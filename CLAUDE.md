@@ -36,7 +36,8 @@ When a bug is reported, always follow this workflow:
   and doc comments on the items, where whoever works on that code reads it. Facts and
   reasons go there; history and "as of" status are left to git.
 - Markdown lives only in `README.md` and `CLAUDE.md` at the root, `HOW_WE_PORTED_CLIPPER2.md`
-  (a public story about the port, kept by choice), license and notice files, and `.claude/` and
+  (a public story about the port, kept by choice), `MIGRATION_NOTES.md` (moving between crate
+  releases: breaking and output changes), license and notice files, and `.claude/` and
   `.cursor/` (agent instructions). The gate `tests/markdown_placement.rs` fails on any other `.md`
   file, untracked ones included; never add a Markdown doc.
 - An idea for later, written down when Lars asks for it, lives in `docs/later/<idea>.md`: it is

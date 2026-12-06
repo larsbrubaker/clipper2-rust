@@ -37,7 +37,7 @@ This port is **feature-complete** — it ports Clipper2 C++ 3.0.0, and its clipp
 - **5 examples** demonstrating clipping, offsetting, rectangle clipping, z-callbacks, and benchmarking
 - **7 Criterion benchmarks** covering boolean ops, offsetting, rect clipping, and simplification
 
-Version 3.0.0 changes output relative to 1.3 (for example, offset outer paths are now wound positively unless `reverse_solution` is set, and intersection points are rounded rather than truncated), and it changes public items, most of them low-level engine internals (`Active`, `OutPt`, `OutRec`, the `ClipperBase` arenas); see the 3.0.0 release notes for these changes and how to migrate.
+Version 3.0.0 changes output relative to 1.3 (for example, offset outer paths are now wound positively unless `reverse_solution` is set, and intersection points are rounded rather than truncated), and it changes public items, most of them low-level engine internals (`Active`, `OutPt`, `OutRec`, the `ClipperBase` arenas); see [MIGRATION_NOTES.md](MIGRATION_NOTES.md) for these changes and how to migrate.
 
 ### Performance
 
