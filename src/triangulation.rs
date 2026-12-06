@@ -1,6 +1,10 @@
 // Copyright Angus Johnson 2010-2026. Distributed under BSL-1.0.
 //! Constrained Delaunay triangulation, ported from Angus Johnson's
-//! `clipper.triangulation.cpp` (Boost Software License 1.0).
+//! `clipper.triangulation.cpp` (Boost Software License 1.0) as of Clipper2 commit
+//! 4da1564 (version string 2.0.1), the module's last revision: it has the #1055/#1056
+//! fixes of 6a36be1, which the Clipper2_2.0.1 tag (21ebba0) predates. Upstream removed
+//! the module in 3.0.0 (commit 1d16960); this crate keeps it, so no C++ of the version
+//! the rest of the crate ports can check its output.
 //!
 //! Uses index arenas instead of C++ pointers, with the same sweep, intersection
 //! repair, and optional Delaunay edge flips. New edges stop at or avoid live
@@ -59,7 +63,7 @@ pub fn triangulate_d(
     solution: &mut PathsD,
     use_delaunay: bool,
 ) -> TriangulateResult {
-    let scale = 10_f64.powi(dec_places.clamp(0, 8));
+    let scale = 10_f64.powf(f64::from(dec_places.clamp(0, 8)));
     let mut ec = 0;
     let input: Paths64 = scale_paths_uniform(paths, scale, &mut ec);
     let mut triangles = Vec::new();

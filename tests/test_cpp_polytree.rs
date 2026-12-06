@@ -99,6 +99,33 @@ fn test_polytree_intersection() {
     assert_eq!(root_child(&solution, 0).polygon().len(), 4);
 }
 
+#[test]
+fn test_polytree_cyclic_splits() {
+    // emptied OutRecs whose splits form a cycle used to recurse forever in CheckSplitOwner
+    let clip = vec![clipper2_rust::make_path64(&[
+        3, 0, 3, 5, 0, 3, 5, 3, 0, 5, 5, 3, 0, 3, 0, 0, 0, 3, 5, 3, 0, 0, 3, 3, 2, 3,
+    ])];
+    let mut clipper = Clipper64::new();
+    clipper.set_preserve_collinear(false);
+    clipper.add_clip(&clip);
+    let mut solution = PolyTree64::new();
+    let mut open_paths = Paths64::new();
+    assert!(clipper.execute_tree(
+        ClipType::Xor,
+        FillRule::EvenOdd,
+        &mut solution,
+        &mut open_paths
+    ));
+    // exact C++ 0812644 output: one childless root child and no open paths
+    assert!(open_paths.is_empty());
+    assert_eq!(root_count(&solution), 1);
+    assert_eq!(
+        root_child(&solution, 0).polygon(),
+        &clipper2_rust::make_path64(&[3, 4, 2, 4, 0, 3, 3, 3])
+    );
+    assert_eq!(root_child(&solution, 0).count(), 0);
+}
+
 // ==========================================================================
 // From TestPolytreeUnion.cpp
 // ==========================================================================
@@ -603,4 +630,516 @@ fn test_polytree_holes2() {
             poi
         );
     }
+}
+
+// C++ PolyPathD::Clear drops the children only: the node keeps its scale, which
+// then scales the children added afterwards
+#[test]
+fn test_polytree_d_clear_keeps_the_scale() {
+    let path = clipper2_rust::make_path64(&[4, 8, 8, 4, 0, 0]);
+    let mut tree = PolyTreeD::new();
+    tree.set_scale(0.25);
+    let first = tree.add_child_from_path64(0, &path);
+    tree.add_child_from_path64(first, &path);
+    tree.clear();
+    assert_eq!(tree.nodes.len(), 1);
+    assert_eq!(tree.root().count(), 0);
+    assert_eq!(tree.root().scale(), 0.25);
+    let child = tree.add_child_from_path64(0, &path);
+    assert_eq!(tree.root().children(), [child]);
+    assert_eq!(tree.nodes[child].scale(), 0.25);
+    assert_eq!(
+        tree.nodes[child].polygon(),
+        &vec![
+            PointD::new(1.0, 2.0),
+            PointD::new(2.0, 1.0),
+            PointD::new(0.0, 0.0)
+        ]
+    );
+}
+
+fn run_tree(clipper: &mut Clipper64, ct: ClipType, fr: clipper2_rust::FillRule) -> PolyTree64 {
+    let mut tree = PolyTree64::new();
+    let mut open_paths = Paths64::new();
+    assert!(clipper.execute_tree(ct, fr, &mut tree, &mut open_paths));
+    tree
+}
+
+/// Subject and clip of TestPolytreeHoles11
+fn holes11_clipper() -> Clipper64 {
+    let path = clipper2_rust::make_path64;
+    // the last subject ring lies beside the first output ring, but its first two vertices test
+    // inside it, so it was nested there as a hole
+    let subject = vec![
+        path(&[145, 49, -84, -41, 55, 28]),
+        path(&[0, 0, -7, -2, -91, -44, -73, -31]),
+        path(&[245, 79, 16, -12, 154, 58]),
+        path(&[99, 30, 93, 27, 7, -16, 26, -1]),
+    ];
+    let clip = vec![
+        path(&[3, -1, -37, 0, -87, -49]),
+        path(&[100, 29, 61, 29, 12, -19]),
+    ];
+    let mut c = Clipper64::new();
+    c.set_preserve_collinear(true);
+    c.add_subject(&subject);
+    c.add_clip(&clip);
+    c
+}
+
+// From TestPolytreeHoles.cpp - TestPolytreeHoles11
+#[test]
+fn test_polytree_holes11() {
+    let tree = run_tree(
+        &mut holes11_clipper(),
+        ClipType::Difference,
+        clipper2_rust::FillRule::Negative,
+    );
+    assert_eq!(tree.root().count(), 3);
+    for &child in tree.root().children() {
+        assert_eq!(tree.nodes[child].count(), 0);
+    }
+}
+
+// From TestPolytreeUnion.cpp - TestPolytreeUnion4 (#15)
+#[test]
+fn test_polytree_union4_issue_15() {
+    // T's long edge runs within half a unit inside Q's, so two of T's vertices test inside Q though
+    // the third is far out. T and Q must stay siblings when other rings change the sweep owner chain
+    let path = clipper2_rust::make_path64;
+    let t = path(&[
+        4748932818,
+        -23578113538,
+        -3129393671,
+        -35034508648,
+        1654977405,
+        -36206664564,
+    ]);
+    let q = path(&[
+        -37415879889,
+        51928432191,
+        -147238353879,
+        -107771683778,
+        -83358307491,
+        -151700673374,
+        26464166499,
+        7999442595,
+    ]);
+    let boxed = |left: i64, top: i64, right: i64, bottom: i64| {
+        path(&[left, top, right, top, right, bottom, left, bottom])
+    };
+    // two bars on the left that the sweep chains Q's nesting through
+    let bar1 = boxed(-200000000000, -160000000000, -199999999990, -107771683778);
+    let bar2 = boxed(-300000000000, -170000000000, -299999999990, -107771683778);
+    // the same second bar reaching down to Q's lowest point, so it is placed before Q
+    let long_bar2 = boxed(-300000000000, -170000000000, -299999999990, 51928432191);
+    // a frame whose hole holds everything else
+    let frame = boxed(-500000000000, -500000000000, 500000000000, 500000000000);
+    let frame_hole = boxed(-400000000000, 400000000000, 400000000000, -400000000000);
+    // a small box between T and Q when T closes
+    let gap_box = boxed(0, -36206664570, 16, -36206664560);
+    // a square beyond 2^44 that shares no scanline with T and Q
+    let far = boxed(0, 1 << 45, 16, (1 << 45) + 16);
+    // two legs left of Q that join above it, after Q closes against the right leg
+    let fork = path(&[
+        -1000000000000,
+        -200000000000,
+        -999999999904,
+        -200000000000,
+        -999999999904,
+        200000000000,
+        -999999999936,
+        200000000000,
+        -999999999936,
+        -175000000000,
+        -999999999968,
+        -175000000000,
+        -999999999968,
+        200000000000,
+        -1000000000000,
+        200000000000,
+    ]);
+
+    let check = |subject: &[&Path64], framed: bool, count: usize| {
+        let mut clipper = Clipper64::new();
+        clipper.add_subject(&subject.iter().map(|&p| p.clone()).collect());
+        clipper.add_clip(&vec![q.clone()]);
+        let tree = run_tree(
+            &mut clipper,
+            ClipType::Union,
+            clipper2_rust::FillRule::NonZero,
+        );
+
+        let mut rings = 0;
+        if framed {
+            assert_eq!(tree.root().count(), 1);
+            let outer = tree.root().children()[0];
+            assert_eq!(tree.nodes[outer].count(), 1);
+            rings = tree.nodes[outer].children()[0];
+        }
+
+        assert_eq!(
+            tree.nodes[rings].count(),
+            count,
+            "{} subjects",
+            subject.len()
+        );
+        for &child in tree.nodes[rings].children() {
+            assert_eq!(tree.nodes[child].count(), 0, "{} subjects", subject.len());
+        }
+    };
+
+    check(&[&t], false, 2);
+    check(&[&t, &bar1, &bar2], false, 4);
+    check(&[&t, &bar1, &bar2, &frame, &frame_hole], true, 4);
+    check(&[&t, &bar1, &long_bar2, &frame, &frame_hole], true, 4);
+    check(&[&t, &gap_box], false, 3);
+    check(&[&t, &far], false, 3);
+    check(&[&t, &fork], false, 3);
+}
+
+/// The tree below `node` as (level, is hole, polygon), in C++ iteration order
+fn flatten(tree: &PolyTree64, node: usize, level: u32, out: &mut Vec<(u32, bool, Path64)>) {
+    for &child in tree.nodes[node].children() {
+        out.push((
+            level,
+            tree.is_hole(child),
+            tree.nodes[child].polygon().clone(),
+        ));
+        flatten(tree, child, level + 1, out);
+    }
+}
+
+// Rust addition: Union NonZero trees whose nesting the sweep owner changes (#15), pinned from
+// C++ at a0871ca, with brute force, default and never-brute-force point-in-polygon tests
+#[test]
+fn test_polytree_sweep_owner_matches_cpp_at_every_pip_threshold() {
+    let path = clipper2_rust::make_path64;
+    type Case = (Paths64, Paths64, &'static [(u32, bool, &'static [i64])]);
+    let cases: [Case; 2] = [
+        (
+            vec![path(&[
+                3, 20, 16, 1, 6, 18, 20, 8, 3, 17, 0, 14, 11, 8, 20, 13, 1, 2, 17, 15,
+            ])],
+            vec![path(&[
+                18, 2, 18, 17, 20, 18, 4, 14, 8, 1, 8, 0, 0, 2, 20, 14,
+            ])],
+            &[
+                (
+                    1,
+                    false,
+                    &[
+                        8, 1, 7, 5, 11, 8, 10, 8, 11, 9, 15, 11, 18, 13, 18, 17, 20, 18, 13, 16, 3,
+                        20, 6, 15, 3, 17, 0, 14, 5, 11, 6, 6, 4, 4, 0, 2, 8, 0,
+                    ],
+                ),
+                (2, true, &[6, 18, 10, 15, 8, 15]),
+                (
+                    1,
+                    false,
+                    &[
+                        19, 8, 20, 8, 19, 9, 20, 14, 18, 13, 18, 12, 16, 11, 15, 10, 18, 9, 18, 2,
+                    ],
+                ),
+                (2, true, &[16, 11, 18, 12, 18, 9]),
+            ],
+        ),
+        (
+            vec![
+                path(&[3, 7, 6, 8, 18, 11, 1, 14, 1, 12, 19, 18]),
+                path(&[8, 20, 5, 20, 17, 12, 7, 1]),
+            ],
+            vec![
+                path(&[4, 10, 10, 13, 2, 6, 7, 10, 2, 19, 3, 14, 17, 12]),
+                path(&[1, 7, 9, 18, 2, 8, 15, 12, 17, 4, 11, 8, 3, 12, 18, 10, 1, 0]),
+            ],
+            &[
+                (1, false, &[8, 20, 5, 20, 8, 18]),
+                (1, false, &[2, 19, 3, 14, 5, 14]),
+                (
+                    1,
+                    false,
+                    &[
+                        7, 4, 7, 1, 12, 6, 13, 7, 17, 4, 16, 9, 18, 10, 15, 10, 18, 11, 16, 11, 15,
+                        10, 15, 12, 16, 11, 17, 12, 14, 14, 19, 18, 12, 16, 9, 18, 8, 18, 8, 16, 6,
+                        14, 5, 14, 5, 13, 1, 14, 1, 12, 5, 13, 4, 12, 3, 12, 4, 11, 1, 7, 1, 0,
+                    ],
+                ),
+                (2, true, &[8, 16, 8, 14, 6, 14]),
+                (2, true, &[4, 11, 6, 11, 4, 10, 6, 10, 7, 10, 6, 9, 2, 8]),
+            ],
+        ),
+    ];
+
+    for (subject, clip, expected) in cases {
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|&(level, hole, coords)| (level, hole, path(coords)))
+            .collect();
+        for threshold in [None, Some(0), Some(usize::MAX)] {
+            let mut c = Clipper64::new();
+            if let Some(threshold) = threshold {
+                c.set_pip_index_threshold(threshold);
+            }
+            c.add_subject(&subject);
+            c.add_clip(&clip);
+            let tree = run_tree(&mut c, ClipType::Union, clipper2_rust::FillRule::NonZero);
+            let mut actual = Vec::new();
+            flatten(&tree, 0, 1, &mut actual);
+            assert_eq!(actual, expected, "threshold {threshold:?}");
+        }
+    }
+}
+
+/// Subject and clip of TestPolytreeHoles12
+fn holes12_paths() -> (Paths64, Paths64) {
+    let path = clipper2_rust::make_path64;
+    let subject = vec![
+        path(&[4661987, -3338246, -5139091, 7063548, 1881207, 4751949]),
+        path(&[
+            -1632099, 3341729, -1632028, 3340963, -1632028, 3340964, -1632100, 3341728,
+        ]),
+        path(&[114, 24, -944, -209, 112, 26]),
+        path(&[-457, 3365, -207, 2965, -707, 2965]),
+    ];
+    let clip = vec![path(&[
+        -9273705, 308667, -1632049, 3341562, -1853707, -1171336, 3483452, -2087477, 4051333,
+        -2690164,
+    ])];
+    (subject, clip)
+}
+
+// From TestPolytreeHoles.cpp - TestPolytreeHoles12
+#[test]
+fn test_polytree_holes12() {
+    // a spike split off the hole and then discarded used to lead the small island past the hole to
+    // the outer ring
+    let (subject, clip) = holes12_paths();
+    let mut c = Clipper64::new();
+    c.add_subject(&subject);
+    c.add_clip(&clip);
+    let tree = run_tree(&mut c, ClipType::Union, clipper2_rust::FillRule::Negative);
+    let mut deepest = 0;
+
+    while let Some(&child) = tree.nodes[deepest].children().iter().find(|&&child| {
+        point_in_polygon(Point64::new(2, 1), tree.nodes[child].polygon())
+            == PointInPolygonResult::IsInside
+    }) {
+        deepest = child;
+    }
+
+    assert_eq!(tree.level(deepest), 3);
+}
+
+/// Subjects, clips and fill rule of a Union, then the C++ tree as (level, is hole,
+/// polygon) and its closed paths
+type PinnedUnion = (
+    (Paths64, Paths64),
+    clipper2_rust::FillRule,
+    &'static [(u32, bool, &'static [i64])],
+    &'static [&'static [i64]],
+);
+
+// Rust addition: A63-A65 nesting pinned from C++ at 3f7132e (except case 0's coordinate
+// (3483452,-2087477), the 733d8da value), with brute force, default and
+// never-brute-force point-in-polygon tests. The deferred case is the island fixture with
+// TestUnionKeepsThinLobe's lobe, moved and mirrored into the notch, in place of the island: the
+// lobe's small triangle waits for the notch to be judged. A PolyTree keeps no notch in either.
+#[test]
+fn test_polytree_small_rings_match_cpp_at_every_pip_threshold() {
+    use clipper2_rust::FillRule;
+    let path = clipper2_rust::make_path64;
+    let island = || {
+        (
+            vec![
+                path(&[
+                    9035040, -1518829, 8467159, -916142, 3130000, 0, 3351655, 4512897, 2983653,
+                    4903454, -4290000, 1480000, 2860000, -7470000,
+                ]),
+                path(&[
+                    4950453, 1244003, 4855102, 1105348, 4910564, 1067208, 5005915, 1205863,
+                ]),
+            ],
+            vec![path(&[
+                6864912, 5923282, -155381, 8234882, 9645694, -2166911,
+            ])],
+        )
+    };
+    let mut deferred = island();
+    deferred.0[1] = path(&[
+        4885512, 1076193, 4885413, 1076093, 4885609, 1076297, 4885503, 1076202,
+    ]);
+    let thin = (
+        vec![path(&[
+            4983885, 1171476, 4983984, 1171376, 4983788, 1171580, 4983894, 1171485,
+        ])],
+        Paths64::new(),
+    );
+    let cases: [PinnedUnion; 4] = [
+        (
+            holes12_paths(),
+            FillRule::Negative,
+            &[
+                (
+                    1,
+                    false,
+                    &[
+                        1881207, 4751949, -5139091, 7063548, -1632088, 3341598, -1632083, 3341548,
+                        -9273705, 308667, 4051333, -2690164, 4661987, -3338246,
+                    ],
+                ),
+                (
+                    2,
+                    true,
+                    &[-1632087, 3341597, -1632053, 3341561, -1632082, 3341549],
+                ),
+                (
+                    2,
+                    true,
+                    &[
+                        -1632035, 3341034, -1632061, 3341319, -1632049, 3341557, 3483452, -2087477,
+                        -1853707, -1171336, -1632061, 3341315,
+                    ],
+                ),
+                (3, false, &[-207, 2965, -457, 3365, -707, 2965]),
+                (3, false, &[114, 24, 112, 26, -944, -209]),
+            ],
+            &[
+                &[
+                    1881207, 4751949, -5139091, 7063548, -1632088, 3341598, -1632083, 3341548,
+                    -9273705, 308667, 4051333, -2690164, 4661987, -3338246,
+                ],
+                &[-1632087, 3341597, -1632053, 3341561, -1632082, 3341549],
+                &[
+                    -1632035, 3341034, -1632061, 3341319, -1632049, 3341557, 3483452, -2087477,
+                    -1853707, -1171336, -1632061, 3341315,
+                ],
+                &[-207, 2965, -457, 3365, -707, 2965],
+                &[114, 24, 112, 26, -944, -209],
+            ],
+        ),
+        (
+            island(),
+            FillRule::NonZero,
+            &[
+                (
+                    1,
+                    false,
+                    &[
+                        9035040, -1518829, 9645694, -2166911, 6864912, 5923282, -155381, 8234882,
+                        2983653, 4903454, -4290000, 1480000, 2860000, -7470000,
+                    ],
+                ),
+                (
+                    2,
+                    true,
+                    &[
+                        5005915, 1205863, 4950453, 1244003, 4855102, 1105348, 4910564, 1067208,
+                    ],
+                ),
+            ],
+            &[
+                &[
+                    9035040, -1518829, 9645694, -2166911, 6864912, 5923282, -155381, 8234882,
+                    2983653, 4903454, -4290000, 1480000, 2860000, -7470000,
+                ],
+                &[
+                    5005915, 1205863, 4950453, 1244003, 4855102, 1105348, 4910564, 1067208,
+                ],
+                &[3130000, 0, 3351655, 4512896, 8467159, -916142],
+            ],
+        ),
+        (
+            deferred,
+            FillRule::NonZero,
+            &[
+                (
+                    1,
+                    false,
+                    &[
+                        9035040, -1518829, 9645694, -2166911, 6864912, 5923282, -155381, 8234882,
+                        2983653, 4903454, -4290000, 1480000, 2860000, -7470000,
+                    ],
+                ),
+                (
+                    2,
+                    true,
+                    &[4885609, 1076297, 4885503, 1076202, 4885511, 1076194],
+                ),
+            ],
+            &[
+                &[
+                    9035040, -1518829, 9645694, -2166911, 6864912, 5923282, -155381, 8234882,
+                    2983653, 4903454, -4290000, 1480000, 2860000, -7470000,
+                ],
+                &[4885609, 1076297, 4885503, 1076202, 4885511, 1076194],
+                &[3130000, 0, 3351655, 4512896, 8467159, -916142],
+                &[4885512, 1076193, 4885511, 1076194, 4885413, 1076093],
+            ],
+        ),
+        (
+            thin,
+            FillRule::NonZero,
+            &[
+                (
+                    1,
+                    false,
+                    &[4983894, 1171485, 4983788, 1171580, 4983886, 1171477],
+                ),
+                (
+                    1,
+                    false,
+                    &[4983886, 1171477, 4983885, 1171476, 4983984, 1171376],
+                ),
+            ],
+            &[
+                &[4983894, 1171485, 4983788, 1171580, 4983886, 1171477],
+                &[4983886, 1171477, 4983885, 1171476, 4983984, 1171376],
+            ],
+        ),
+    ];
+
+    for ((subject, clip), fill_rule, tree, paths) in cases {
+        let expected_tree: Vec<_> = tree
+            .iter()
+            .map(|&(level, hole, coords)| (level, hole, path(coords)))
+            .collect();
+        let expected_paths: Paths64 = paths.iter().map(|coords| path(coords)).collect();
+        for threshold in [None, Some(0), Some(usize::MAX)] {
+            let mut c = Clipper64::new();
+            if let Some(threshold) = threshold {
+                c.set_pip_index_threshold(threshold);
+            }
+            c.add_subject(&subject);
+            c.add_clip(&clip);
+            let mut actual = Vec::new();
+            flatten(
+                &run_tree(&mut c, ClipType::Union, fill_rule),
+                0,
+                1,
+                &mut actual,
+            );
+            assert_eq!(actual, expected_tree, "threshold {threshold:?}");
+            let mut solution = Paths64::new();
+            assert!(c.execute(ClipType::Union, fill_rule, &mut solution, None));
+            assert_eq!(solution, expected_paths, "threshold {threshold:?}");
+        }
+    }
+}
+
+// Rust addition: BuildPathD keeps A65's thin lobes too, pinned from C++ at 3f7132e
+#[test]
+fn test_union_d_thin_lobe_matches_cpp_output() {
+    let path = clipper2_rust::make_path_d;
+    let subject = vec![path(&[
+        4983885.0, 1171476.0, 4983984.0, 1171376.0, 4983788.0, 1171580.0, 4983894.0, 1171485.0,
+    ])];
+    let solution = clipper2_rust::union_subjects_d(&subject, clipper2_rust::FillRule::NonZero, 0);
+    assert_eq!(
+        solution,
+        vec![
+            path(&[4983894.0, 1171485.0, 4983788.0, 1171580.0, 4983886.5, 1171477.5]),
+            path(&[4983886.5, 1171477.5, 4983885.0, 1171476.0, 4983984.0, 1171376.0]),
+        ]
+    );
 }

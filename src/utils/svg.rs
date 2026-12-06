@@ -170,7 +170,7 @@ impl SvgWriter {
     /// Direct port from C++ `SvgWriter(int precision)`.
     pub fn new(precision: i32) -> Self {
         Self {
-            scale: 10.0_f64.powi(precision),
+            scale: 10.0_f64.powf(f64::from(precision)),
             fill_rule: FillRule::NonZero,
             coords_style: CoordsStyle::default(),
             text_infos: Vec::new(),

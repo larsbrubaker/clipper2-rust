@@ -36,6 +36,21 @@ impl OutPt2 {
     }
 }
 
+/// get_bounds_path for Point64 paths. Clipping spends much of its time here on
+/// paths wholly inside or outside the rect, and with Ord::min and max this
+/// compiles much tighter than the generic function
+fn bounds64(path: &Path64) -> Rect64 {
+    let (mut left, mut top) = (i64::MAX, i64::MAX);
+    let (mut right, mut bottom) = (i64::MIN, i64::MIN);
+    for p in path {
+        left = left.min(p.x);
+        top = top.min(p.y);
+        right = right.max(p.x);
+        bottom = bottom.max(p.y);
+    }
+    Rect64::new(left, top, right, bottom)
+}
+
 // ============================================================================
 // Free helper functions
 // Direct port from clipper.rectclip.cpp lines 19-311
@@ -121,7 +136,7 @@ fn get_segment_intersection(
     }
 
     // segments must intersect to get here
-    get_segment_intersect_pt(p1, p2, p3, p4, ip)
+    get_line_intersect_pt(p1, p2, p3, p4, ip)
 }
 
 /// Get intersection of a point-pair with the rect boundary closest to 'p'
@@ -632,7 +647,7 @@ impl RectClip64 {
 
             crossing_loc = loc;
             if !get_intersection(
-                &self.rect_as_path.clone(),
+                &self.rect_as_path,
                 path[i],
                 prev_pt,
                 &mut crossing_loc,
@@ -685,8 +700,7 @@ impl RectClip64 {
             } else if prev != Location::Inside {
                 // passing right through rect
                 loc = prev;
-                let rect_as_path = self.rect_as_path.clone();
-                get_intersection(&rect_as_path, prev_pt, path[i], &mut loc, &mut ip2);
+                get_intersection(&self.rect_as_path, prev_pt, path[i], &mut loc, &mut ip2);
 
                 if crossing_prev != Location::Inside && crossing_prev != loc {
                     self.add_corner_prev_curr(crossing_prev, loc);
@@ -737,8 +751,9 @@ impl RectClip64 {
         } else if loc != Location::Inside && (loc != first_cross || self.start_locs.len() > 2) {
             if !self.start_locs.is_empty() {
                 let mut p = loc;
-                let start_locs_clone = self.start_locs.clone();
-                for &loc2 in &start_locs_clone {
+                // add_corner_loc leaves start_locs as it is
+                for i in 0..self.start_locs.len() {
+                    let loc2 = self.start_locs[i];
                     if p == loc2 {
                         continue;
                     }
@@ -1068,11 +1083,8 @@ impl RectClip64 {
             }
         }
 
+        // C++ checks degeneracy only on entry, so a ring reduced to one node is kept
         *op_idx_ref = Some(op2_idx);
-        if self.arena[op2_idx].next == self.arena[op2_idx].prev {
-            *op_idx_ref = None;
-            return Path64::new();
-        }
 
         let mut result = Path64::new();
         let start = op2_idx;
@@ -1097,7 +1109,7 @@ impl RectClip64 {
             if path.len() < 3 {
                 continue;
             }
-            self.path_bounds = get_bounds_path(path);
+            self.path_bounds = bounds64(path);
             if !self.rect.intersects(&self.path_bounds) {
                 continue;
             } else if self.rect.contains_rect(&self.path_bounds) {
@@ -1137,11 +1149,9 @@ impl RectClip64 {
 pub struct RectClipLines64 {
     rect: Rect64,
     rect_as_path: Path64,
-    #[allow(dead_code)]
-    rect_mp: Point64,
+    // unlike C++, no midpoint or start locations: the line clipper never reads them
     arena: Vec<OutPt2>,
     results: Vec<Option<usize>>,
-    start_locs: Vec<Location>,
 }
 
 impl RectClipLines64 {
@@ -1149,21 +1159,17 @@ impl RectClipLines64 {
     /// Direct port from clipper.rectclip.h line 75
     pub fn new(rect: Rect64) -> Self {
         let rect_as_path = rect.as_path();
-        let rect_mp = rect.mid_point();
         Self {
             rect,
             rect_as_path,
-            rect_mp,
             arena: Vec::new(),
             results: Vec::new(),
-            start_locs: Vec::new(),
         }
     }
 
     fn clear(&mut self) {
         self.arena.clear();
         self.results.clear();
-        self.start_locs.clear();
     }
 
     /// Add a point (same logic as RectClip64::Add)
@@ -1345,7 +1351,7 @@ impl RectClipLines64 {
 
             let mut crossing_loc = loc;
             if !get_intersection(
-                &self.rect_as_path.clone(),
+                &self.rect_as_path,
                 path[i],
                 prev_pt,
                 &mut crossing_loc,
@@ -1361,8 +1367,13 @@ impl RectClipLines64 {
             } else if prev != Location::Inside {
                 // passing right through rect
                 crossing_loc = prev;
-                let rect_as_path = self.rect_as_path.clone();
-                get_intersection(&rect_as_path, prev_pt, path[i], &mut crossing_loc, &mut ip2);
+                get_intersection(
+                    &self.rect_as_path,
+                    prev_pt,
+                    path[i],
+                    &mut crossing_loc,
+                    &mut ip2,
+                );
                 self.add(ip2, true);
                 self.add(ip, false);
             } else {
@@ -1405,7 +1416,7 @@ impl RectClipLines64 {
         }
 
         for path in paths {
-            let path_rec = get_bounds_path(path);
+            let path_rec = bounds64(path);
             if !self.rect.intersects(&path_rec) {
                 continue;
             }

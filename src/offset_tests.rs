@@ -299,7 +299,8 @@ fn test_offset_shrink_to_nothing() {
 
 #[test]
 fn test_offset_insignificant_delta() {
-    // Delta < 0.5 should just return the original paths
+    // |delta| < 0.5 is insignificant: C++ keeps the non-stray paths of closed polygon groups
+    // (reversed in a reversed group) and drops open paths, so this square stays one path
     let mut co = ClipperOffset::new_default();
     let square = make_square(100);
     co.add_path(&square, JoinType::Miter, EndType::Polygon);
@@ -307,7 +308,7 @@ fn test_offset_insignificant_delta() {
     let mut result = Paths64::new();
     co.execute(0.1, &mut result);
 
-    assert_eq!(result.len(), 1, "Should return the original path");
+    assert_eq!(result.len(), 1, "the square should stay one path");
     assert_eq!(result[0].len(), square.len());
 }
 
@@ -572,7 +573,7 @@ fn test_offset_orientation_positive() {
     co.execute(10.0, &mut result);
 
     assert!(!result.is_empty());
-    // The result orientation should match the input orientation
+    // outers come out positive, here the same as the input
     let result_area = area(&result[0]);
     assert!(
         (original_area > 0.0) == (result_area > 0.0),
@@ -584,7 +585,7 @@ fn test_offset_orientation_positive() {
 
 #[test]
 fn test_offset_orientation_negative() {
-    // Clockwise polygon (negative area) should stay clockwise after inflate
+    // a clockwise polygon comes out positive, like any other (C++ 64a9ecc)
     let mut co = ClipperOffset::new_default();
     let cw_square = vec![
         Point64::new(0, 100),
@@ -592,19 +593,16 @@ fn test_offset_orientation_negative() {
         Point64::new(100, 0),
         Point64::new(0, 0),
     ];
-    let original_area = area(&cw_square);
     co.add_path(&cw_square, JoinType::Miter, EndType::Polygon);
 
     let mut result = Paths64::new();
     co.execute(10.0, &mut result);
 
-    assert!(!result.is_empty());
-    let result_area = area(&result[0]);
-    assert!(
-        (original_area > 0.0) == (result_area > 0.0),
-        "Orientation should be preserved: original={}, result={}",
-        original_area,
-        result_area
+    assert_eq!(
+        result,
+        vec![crate::make_path64(&[
+            110, 110, -10, 110, -10, -10, 110, -10
+        ])]
     );
 }
 
@@ -754,7 +752,8 @@ fn test_offset_no_groups() {
 
 #[test]
 fn test_offset_zero_delta() {
-    // Zero delta should return original paths
+    // a zero delta is insignificant (as in test_offset_insignificant_delta): this closed
+    // square stays one path
     let mut co = ClipperOffset::new_default();
     let square = make_square(100);
     co.add_path(&square, JoinType::Miter, EndType::Polygon);

@@ -4,6 +4,7 @@
 //
 // These are integration tests matching the original GoogleTest suite.
 
+use clipper2_rust::core::constants::{MAX_COORD, MIN_COORD};
 use clipper2_rust::core::*;
 use clipper2_rust::engine::ClipType;
 use clipper2_rust::engine_public::*;
@@ -187,8 +188,7 @@ fn test_simplify_path_cpp() {
         0, 0, 1, 1, 0, 20, 0, 21, 1, 40, 0, 41, 0, 60, 0, 61, 0, 80, 1, 81, 0, 100,
     ]);
     let output = clipper2_rust::simplify_path(&input, 2.0, false);
-    let len = clipper2_rust::path_length(&output, false);
-    assert!((len - 100.0).abs() < 1.0, "Length was {}", len);
+    assert_eq!(clipper2_rust::path_length(&output, false), 100.0);
     assert_eq!(output.len(), 2);
 }
 
@@ -250,4 +250,156 @@ fn test_negative_orientation() {
     let solution = clipper2_rust::union_64(&subjects, &clips, FillRule::Negative);
     assert_eq!(solution.len(), 1);
     assert_eq!(solution[0].len(), 12);
+}
+
+// ==========================================================================
+// From TestIsCollinear.cpp - TestCompareProducts
+// ==========================================================================
+
+#[test]
+fn test_compare_products() {
+    // the largest coordinate difference, and two products above 2^64 that
+    // differ only in the low word
+    let m: i64 = 2 * MAX_COORD;
+    let p: i64 = (1 << 32) + 1;
+    let q: i64 = 1 << 32;
+    let parts = |a, b| {
+        let r = multiply_i64(a, b);
+        (r.hi, r.lo)
+    };
+
+    assert_eq!(parts(-1, 1), (-1, u64::MAX));
+    assert_eq!(parts(i64::MIN, i64::MIN), (1 << 62, 0));
+    assert_eq!(parts(i64::MIN, i64::MAX), (-(1 << 62), 1 << 63));
+    assert_eq!(parts(-m, m), parts(m, -m));
+
+    assert_eq!(compare_products(0, m, 0, -m), 0);
+    assert_eq!(compare_products(0, 0, -1, 1), 1);
+    assert_eq!(compare_products(0, 0, 1, 1), -1);
+    assert_eq!(compare_products(m, m, m, m), 0);
+    assert_eq!(compare_products(-m, -m, m, m), 0);
+    assert_eq!(compare_products(-m, m, m, -m), 0);
+    assert_eq!(compare_products(m, m, m, m - 1), 1);
+    assert_eq!(compare_products(-m, m, m, 1 - m), -1);
+    assert_eq!(compare_products(-m, m, m, m), -1);
+    assert_eq!(compare_products(m, m, -m, m), 1);
+    assert_eq!(compare_products(p, p, q, q + 2), 1);
+    assert_eq!(compare_products(q, q + 2, p, p), -1);
+    assert_eq!(compare_products(-p, p, -q, q + 2), -1);
+    assert_eq!(compare_products(-p, -p, q, -q - 2), 1);
+    assert!(products_are_equal(-p, p, p, -p));
+    assert!(!products_are_equal(p, p, q, q + 2));
+}
+
+// ==========================================================================
+// From TestRounding.cpp - TestRoundToInt64
+// C++ also repeats this under the other fenv rounding modes. That part is not
+// ported: this crate requires the default environment (round-to-nearest,
+// ties-to-even; exceptions disabled), and on hard-float targets running it in
+// another mode is undefined behaviour (see round_to_int64), so there is no
+// valid result to pin
+// ==========================================================================
+
+#[test]
+fn test_round_to_int64() {
+    for (value, expected) in [
+        (0.0, 0),
+        (-0.0, 0),
+        (0.5, 0),
+        (-0.5, 0),
+        (1.5, 2),
+        (-1.5, -2),
+        (2.5, 2),
+        (-2.5, -2),
+        (2.4, 2),
+        (-2.6, -3),
+        (0.49999999999999994, 0),
+        (-0.49999999999999994, 0),
+        (4503599627370495.5, 4503599627370496),
+        (-4503599627370495.5, -4503599627370496),
+        (9007199254740992.0, 9007199254740992),
+        (-9007199254740994.0, -9007199254740994),
+        (1e18, 1_000_000_000_000_000_000),
+        (MAX_COORD as f64, MAX_COORD as f64 as i64),
+        (MIN_COORD as f64, MIN_COORD as f64 as i64),
+    ] {
+        assert_eq!(round_to_int64(value), expected, "value {}", value);
+    }
+}
+
+// the targets whose C++ binary converts an out-of-range double to INT64_MIN
+const INDEFINITE_CAST: bool = cfg!(any(
+    target_arch = "x86_64",
+    target_arch = "x86",
+    all(
+        target_arch = "wasm32",
+        not(target_feature = "nontrapping-fptoint")
+    )
+));
+
+// Rust addition: outside i64, RoundToInt64 gives what the target's conversion instruction
+// does; the values are from the C++ binary of each architecture
+#[test]
+fn test_round_to_int64_out_of_range() {
+    let two_63 = 2f64.powi(63);
+    // x86-64, i686 and wasm32 without nontrapping-fptoint give INT64_MIN for all of them;
+    // arm64 and wasm32 with the feature saturate
+    let (nan, above) = if INDEFINITE_CAST {
+        (i64::MIN, i64::MIN)
+    } else {
+        (0, i64::MAX)
+    };
+    for (value, expected) in [
+        (f64::NAN, nan),
+        (f64::INFINITY, above),
+        (two_63, above),
+        (1e19, above),
+        (two_63 - 1024.0, i64::MAX - 1023),
+        (-two_63, i64::MIN),
+        (-two_63 - 2048.0, i64::MIN),
+        (-1e19, i64::MIN),
+        (f64::NEG_INFINITY, i64::MIN),
+    ] {
+        assert_eq!(round_to_int64(value), expected, "value {}", value);
+    }
+}
+
+// Rust addition: GetClosestPointOnSegment rounds its displacement with RoundToInt64; the
+// displacement here is 2^63, and the values are from the C++ binary of each architecture
+#[test]
+fn test_closest_point_on_segment_displacement_out_of_range() {
+    let end = Point64::new(i64::MAX, 0);
+    let expected = if INDEFINITE_CAST { i64::MIN } else { i64::MAX };
+    assert_eq!(
+        get_closest_point_on_segment(end, Point64::new(0, 0), end),
+        Point64::new(expected, 0)
+    );
+}
+
+#[test]
+fn test_integer_vector_products_do_not_wrap() {
+    // each integer product is exact before it becomes a double
+    const B: i64 = 1 << 32;
+    let v = Point64::new(B, 0);
+    assert_eq!(dot_product_two_vectors(v, v), 18446744073709551616.0);
+    assert_eq!(
+        cross_product_two_vectors(Point64::new(0, B), v),
+        18446744073709551616.0
+    );
+    let v = Point::<i32>::new(50000, 0);
+    assert_eq!(dot_product_two_vectors(v, v), 2500000000.0);
+    assert_eq!(
+        cross_product_two_vectors(Point::<i32>::new(0, 50000), v),
+        2500000000.0
+    );
+}
+
+#[test]
+fn test_closest_point_on_segment_saturates_out_of_range() {
+    // the displacement rounds up as a double, so the final integer add overflows
+    let end = Point64::new(i64::MAX, 0);
+    assert_eq!(
+        get_closest_point_on_segment(end, Point64::new(1024, 0), end),
+        end
+    );
 }

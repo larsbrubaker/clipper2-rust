@@ -1,7 +1,7 @@
 //! Engine free functions - standalone utility functions for the sweep-line algorithm
 //!
 //! Direct port from clipper.engine.cpp
-//! Copyright (c) Angus Johnson 2010-2025
+//! Copyright (c) Angus Johnson 2010-2026
 
 use crate::core::*;
 use crate::engine::*;
@@ -60,7 +60,9 @@ pub fn get_dx(pt1: Point64, pt2: Point64) -> f64 {
 }
 
 /// Get the x coordinate of an active edge at a given y
-/// Direct port from clipper.engine.cpp line 127
+/// Port from clipper.engine.cpp TopX; unlike C++ (undefined there), a sum leaving i64
+/// wraps: extrapolating a near-horizontal edge far past its own y range near MAX_COORD
+/// can do that
 #[inline]
 pub fn top_x(ae: &Active, current_y: i64) -> i64 {
     if current_y == ae.top.y || ae.top.x == ae.bot.x {
@@ -68,7 +70,8 @@ pub fn top_x(ae: &Active, current_y: i64) -> i64 {
     } else if current_y == ae.bot.y {
         ae.bot.x
     } else {
-        ae.bot.x + crate::core::nearbyint_f64(ae.dx * (current_y - ae.bot.y) as f64) as i64
+        let offset = crate::core::round_to_int64(ae.dx * (current_y - ae.bot.y) as f64);
+        ae.bot.x.wrapping_add(offset)
     }
 }
 
@@ -153,12 +156,12 @@ pub fn is_maxima_active(e: &Active, vertex_arena: &[Vertex]) -> bool {
 }
 
 /// Count points in an OutPt circular list
-/// Direct port from clipper.engine.cpp line 266
-pub fn point_count(op_start: usize, outpt_arena: &[OutPt]) -> i32 {
+/// Direct port from clipper.engine.cpp PointCount
+pub fn point_count(op_start: usize, outpt_arena: &[OutPt]) -> usize {
     let mut op2 = op_start;
     let mut cnt = 0;
     loop {
-        op2 = outpt_arena[op2].next;
+        op2 = outpt_arena[op2].next_idx();
         cnt += 1;
         if op2 == op_start {
             break;
@@ -173,7 +176,7 @@ pub fn point_count(op_start: usize, outpt_arena: &[OutPt]) -> i32 {
 pub fn is_invalid_path(op: Option<usize>, outpt_arena: &[OutPt]) -> bool {
     match op {
         None => true,
-        Some(idx) => outpt_arena[idx].next == idx,
+        Some(idx) => outpt_arena[idx].next_idx() == idx,
     }
 }
 
@@ -183,10 +186,10 @@ pub fn area_outpt(op_start: usize, outpt_arena: &[OutPt]) -> f64 {
     let mut result = 0.0;
     let mut op2 = op_start;
     loop {
-        let prev_idx = outpt_arena[op2].prev;
+        let prev_idx = outpt_arena[op2].prev_idx();
         result += (outpt_arena[prev_idx].pt.y + outpt_arena[op2].pt.y) as f64
             * (outpt_arena[prev_idx].pt.x - outpt_arena[op2].pt.x) as f64;
-        op2 = outpt_arena[op2].next;
+        op2 = outpt_arena[op2].next_idx();
         if op2 == op_start {
             break;
         }
@@ -208,8 +211,8 @@ pub fn area_triangle(pt1: Point64, pt2: Point64, pt3: Point64) -> f64 {
 pub fn reverse_out_pts(op_start: usize, outpt_arena: &mut [OutPt]) {
     let mut op1 = op_start;
     loop {
-        std::mem::swap(&mut outpt_arena[op1].next, &mut outpt_arena[op1].prev);
-        op1 = outpt_arena[op1].prev; // advance to original next (now in prev)
+        outpt_arena[op1].swap_links();
+        op1 = outpt_arena[op1].prev_idx(); // advance to original next (now in prev)
         if op1 == op_start {
             break;
         }
@@ -227,14 +230,16 @@ pub fn intersect_list_sort(a: &IntersectNode, b: &IntersectNode) -> std::cmp::Or
 }
 
 /// Get the maxima pair for an active edge
-/// Direct port from clipper.engine.cpp line 254
-pub fn get_maxima_pair(e: &Active, active_arena: &[Active]) -> Option<usize> {
-    let mut e2_idx = e.next_in_ael;
+/// Port from clipper.engine.cpp GetMaximaPair; unlike C++, it takes the edge's
+/// arena index and the AEL links
+pub fn get_maxima_pair(e: usize, active_arena: &[Active], ael_next: &AelNext) -> Option<usize> {
+    let vertex_top = active_arena[e].vertex_top;
+    let mut e2_idx = ael_next.get(e);
     while let Some(idx) = e2_idx {
-        if active_arena[idx].vertex_top == e.vertex_top {
+        if active_arena[idx].vertex_top == vertex_top {
             return Some(idx);
         }
-        e2_idx = active_arena[idx].next_in_ael;
+        e2_idx = ael_next.get(idx);
     }
     None
 }
@@ -287,6 +292,7 @@ pub fn get_curr_y_maxima_vertex(e: &Active, vertex_arena: &[Vertex]) -> Option<u
 
 /// Check if the AEL ordering is valid between two active edges
 /// Direct port from clipper.engine.cpp IsValidAelOrder (line 1119)
+#[inline]
 pub fn is_valid_ael_order(
     resident: &Active,
     newcomer: &Active,
@@ -296,7 +302,18 @@ pub fn is_valid_ael_order(
     if newcomer.curr_x != resident.curr_x {
         return newcomer.curr_x > resident.curr_x;
     }
+    is_valid_ael_order_at_same_x(resident, newcomer, vertex_arena, minima_list)
+}
 
+/// is_valid_ael_order for edges with the same curr_x, out of line as most calls
+/// need only the comparison before it
+#[inline(never)]
+fn is_valid_ael_order_at_same_x(
+    resident: &Active,
+    newcomer: &Active,
+    vertex_arena: &[Vertex],
+    minima_list: &[LocalMinima],
+) -> bool {
     // get the turning direction: resident.top, newcomer.bot, newcomer.top
     let i = cross_product_sign(
         vertex_arena[resident.vertex_top].pt,
@@ -356,32 +373,31 @@ pub fn is_valid_ael_order(
 // Path building functions
 // ============================================================================
 
-/// Build a Path64 from an OutRec
-/// Direct port from clipper.engine.cpp GetCleanPath equivalent
-pub fn get_clean_path(op_start: usize, outpt_arena: &[OutPt]) -> Path64 {
+/// The OutPt list's path without the points inside horizontal or vertical runs
+/// Direct port from clipper.engine.cpp GetCleanPath
+pub fn get_clean_path(op: usize, outpt_arena: &[OutPt]) -> Path64 {
+    let pt = |i: usize| outpt_arena[i].pt;
+    let next = |i: usize| outpt_arena[i].next_idx();
+    let prev = |i: usize| outpt_arena[i].prev_idx();
     let mut result = Path64::new();
-    let mut op = op_start;
-    loop {
-        let prev = outpt_arena[op].prev;
-        let next = outpt_arena[op].next;
-        if outpt_arena[op].pt == outpt_arena[prev].pt
-            || is_collinear(
-                outpt_arena[prev].pt,
-                outpt_arena[op].pt,
-                outpt_arena[next].pt,
-            )
+    let mut op2 = op;
+    while next(op2) != op
+        && ((pt(op2).x == pt(next(op2)).x && pt(op2).x == pt(prev(op2)).x)
+            || (pt(op2).y == pt(next(op2)).y && pt(op2).y == pt(prev(op2)).y))
+    {
+        op2 = next(op2);
+    }
+    result.push(pt(op2));
+    let mut prev_op = op2;
+    op2 = next(op2);
+    while op2 != op {
+        if (pt(op2).x != pt(next(op2)).x || pt(op2).x != pt(prev_op).x)
+            && (pt(op2).y != pt(next(op2)).y || pt(op2).y != pt(prev_op).y)
         {
-            op = next;
-            if op == op_start {
-                break;
-            }
-            continue;
+            result.push(pt(op2));
+            prev_op = op2;
         }
-        result.push(outpt_arena[op].pt);
-        op = next;
-        if op == op_start {
-            break;
-        }
+        op2 = next(op2);
     }
     result
 }
@@ -396,10 +412,10 @@ pub fn get_clean_path(op_start: usize, outpt_arena: &[OutPt]) -> Path64 {
 pub fn get_real_outrec(outrec_list: &[OutRec], idx: usize) -> Option<usize> {
     let mut i = Some(idx);
     while let Some(cur) = i {
-        if outrec_list[cur].pts.is_some() {
+        if outrec_list[cur].pts().is_some() {
             return Some(cur);
         }
-        i = outrec_list[cur].owner;
+        i = outrec_list[cur].owner();
     }
     None
 }
@@ -412,7 +428,7 @@ pub fn is_valid_owner(outrec_list: &[OutRec], outrec_idx: usize, test_owner_idx:
         if idx == outrec_idx {
             return false;
         }
-        tmp = outrec_list[idx].owner;
+        tmp = outrec_list[idx].owner();
     }
     true
 }
@@ -427,14 +443,21 @@ pub fn pts_really_close(pt1: Point64, pt2: Point64) -> bool {
 /// Check if an OutPt triangle is very small
 /// Direct port from clipper.engine.cpp IsVerySmallTriangle (line 441)
 pub fn is_very_small_triangle(op_idx: usize, outpt_arena: &[OutPt]) -> bool {
-    let next = outpt_arena[op_idx].next;
-    let prev = outpt_arena[op_idx].prev;
-    if outpt_arena[next].next != prev {
+    let next = outpt_arena[op_idx].next_idx();
+    let prev = outpt_arena[op_idx].prev_idx();
+    if outpt_arena[next].next_idx() != prev {
         return false;
     }
     pts_really_close(outpt_arena[prev].pt, outpt_arena[next].pt)
         || pts_really_close(outpt_arena[op_idx].pt, outpt_arena[next].pt)
         || pts_really_close(outpt_arena[op_idx].pt, outpt_arena[prev].pt)
+}
+
+/// Whether the ring through `op` has fewer than three OutPts
+/// Direct port from clipper.engine.cpp CleanCollinear, which writes it inline
+pub(crate) fn is_degenerate_ring(op: usize, outpt_arena: &[OutPt]) -> bool {
+    let next = outpt_arena[op].next_idx();
+    next == op || next == outpt_arena[op].prev_idx()
 }
 
 /// Check if a closed path is valid
@@ -443,11 +466,11 @@ pub fn is_valid_closed_path(op: Option<usize>, outpt_arena: &[OutPt]) -> bool {
     match op {
         None => false,
         Some(idx) => {
-            let next = outpt_arena[idx].next;
+            let next = outpt_arena[idx].next_idx();
             if next == idx {
                 return false;
             }
-            let prev = outpt_arena[idx].prev;
+            let prev = outpt_arena[idx].prev_idx();
             if next == prev {
                 return false;
             }
@@ -465,7 +488,7 @@ pub fn outrec_is_ascending(
     active_arena: &[Active],
 ) -> bool {
     if let Some(or_idx) = active_arena[hot_edge_idx].outrec {
-        outrec_list[or_idx].front_edge == Some(hot_edge_idx)
+        outrec_list[or_idx].front_edge() == Some(hot_edge_idx)
     } else {
         false
     }
@@ -474,21 +497,25 @@ pub fn outrec_is_ascending(
 /// Swap front and back sides of an OutRec
 /// Direct port from clipper.engine.cpp SwapFrontBackSides (line 460)
 pub fn swap_front_back_sides(outrec_idx: usize, outrec_list: &mut [OutRec], outpt_arena: &[OutPt]) {
-    std::mem::swap(
-        &mut outrec_list[outrec_idx].front_edge,
-        &mut outrec_list[outrec_idx].back_edge,
-    );
-    if let Some(pts) = outrec_list[outrec_idx].pts {
-        outrec_list[outrec_idx].pts = Some(outpt_arena[pts].next);
+    let outrec = &mut outrec_list[outrec_idx];
+    let (front, back) = (outrec.front_edge(), outrec.back_edge());
+    outrec.set_front_edge(back);
+    outrec.set_back_edge(front);
+    if let Some(pts) = outrec_list[outrec_idx].pts() {
+        outrec_list[outrec_idx].set_pts(Some(outpt_arena[pts].next_idx()));
     }
 }
 
 /// Check if intersect node edges are adjacent in AEL
 /// Direct port from clipper.engine.cpp EdgesAdjacentInAEL (line 468)
 #[inline]
-pub fn edges_adjacent_in_ael(inode: &IntersectNode, active_arena: &[Active]) -> bool {
-    active_arena[inode.edge1].next_in_ael == Some(inode.edge2)
-        || active_arena[inode.edge1].prev_in_ael == Some(inode.edge2)
+pub fn edges_adjacent_in_ael(
+    inode: &IntersectNode,
+    active_arena: &[Active],
+    ael_next: &AelNext,
+) -> bool {
+    ael_next.get(inode.edge1) == Some(inode.edge2)
+        || active_arena[inode.edge1].prev_in_ael() == Some(inode.edge2)
 }
 
 /// Check if an edge is joined
@@ -504,19 +531,24 @@ pub fn set_owner(outrec_list: &mut [OutRec], outrec_idx: usize, new_owner_idx: u
     // precondition: new_owner_idx is valid
     // Direct port from C++: new_owner->owner = GetRealOutRec(new_owner->owner);
     // When owner is None, GetRealOutRec returns None (C++ handles nullptr correctly)
-    outrec_list[new_owner_idx].owner = match outrec_list[new_owner_idx].owner {
+    let owner = match outrec_list[new_owner_idx].owner() {
         Some(owner_idx) => get_real_outrec(outrec_list, owner_idx),
         None => None,
     };
+    if owner != outrec_list[new_owner_idx].owner() {
+        outrec_list[new_owner_idx].set_owner(owner);
+        outrec_list[new_owner_idx].is_sweep_ring = false;
+    }
     let mut tmp = Some(new_owner_idx);
     while let Some(t) = tmp {
         if t == outrec_idx {
-            outrec_list[new_owner_idx].owner = outrec_list[outrec_idx].owner;
+            outrec_list[new_owner_idx].set_owner(outrec_list[outrec_idx].owner());
+            outrec_list[new_owner_idx].is_sweep_ring = false;
             break;
         }
-        tmp = outrec_list[t].owner;
+        tmp = outrec_list[t].owner();
     }
-    outrec_list[outrec_idx].owner = Some(new_owner_idx);
+    outrec_list[outrec_idx].set_owner(Some(new_owner_idx));
 }
 
 /// Point in polygon test for OutPt-based polygons
@@ -526,8 +558,8 @@ pub fn point_in_op_polygon(
     op_start: usize,
     outpt_arena: &[OutPt],
 ) -> PointInPolygonResult {
-    let next = outpt_arena[op_start].next;
-    if next == op_start || outpt_arena[op_start].prev == next {
+    let next = outpt_arena[op_start].next_idx();
+    if next == op_start || outpt_arena[op_start].prev_idx() == next {
         return PointInPolygonResult::IsOutside;
     }
 
@@ -536,7 +568,7 @@ pub fn point_in_op_polygon(
         if outpt_arena[op].pt.y != pt.y {
             break;
         }
-        op = outpt_arena[op].next;
+        op = outpt_arena[op].next_idx();
         if op == op_start {
             break;
         }
@@ -548,16 +580,16 @@ pub fn point_in_op_polygon(
     let mut is_above = outpt_arena[op].pt.y < pt.y;
     let starting_above = is_above;
     let mut val = 0;
-    let mut op2 = outpt_arena[op].next;
+    let mut op2 = outpt_arena[op].next_idx();
 
     while op2 != op {
         if is_above {
             while op2 != op && outpt_arena[op2].pt.y < pt.y {
-                op2 = outpt_arena[op2].next;
+                op2 = outpt_arena[op2].next_idx();
             }
         } else {
             while op2 != op && outpt_arena[op2].pt.y > pt.y {
-                op2 = outpt_arena[op2].next;
+                op2 = outpt_arena[op2].next_idx();
             }
         }
         if op2 == op {
@@ -565,21 +597,21 @@ pub fn point_in_op_polygon(
         }
 
         if outpt_arena[op2].pt.y == pt.y {
-            let prev = outpt_arena[op2].prev;
+            let prev = outpt_arena[op2].prev_idx();
             if outpt_arena[op2].pt.x == pt.x
                 || (outpt_arena[op2].pt.y == outpt_arena[prev].pt.y
                     && (pt.x < outpt_arena[prev].pt.x) != (pt.x < outpt_arena[op2].pt.x))
             {
                 return PointInPolygonResult::IsOn;
             }
-            op2 = outpt_arena[op2].next;
+            op2 = outpt_arena[op2].next_idx();
             if op2 == op {
                 break;
             }
             continue;
         }
 
-        let prev = outpt_arena[op2].prev;
+        let prev = outpt_arena[op2].prev_idx();
         if pt.x < outpt_arena[op2].pt.x && pt.x < outpt_arena[prev].pt.x {
             // do nothing
         } else if pt.x > outpt_arena[prev].pt.x && pt.x > outpt_arena[op2].pt.x {
@@ -594,11 +626,11 @@ pub fn point_in_op_polygon(
             }
         }
         is_above = !is_above;
-        op2 = outpt_arena[op2].next;
+        op2 = outpt_arena[op2].next_idx();
     }
 
     if is_above != starting_above {
-        let prev = outpt_arena[op2].prev;
+        let prev = outpt_arena[op2].prev_idx();
         let i = cross_product_sign(outpt_arena[prev].pt, outpt_arena[op2].pt, pt);
         if i == 0 {
             return PointInPolygonResult::IsOn;
@@ -640,7 +672,7 @@ pub fn path2_contains_path1_outpt(
             }
             _ => {}
         }
-        op = outpt_arena[op].next;
+        op = outpt_arena[op].next_idx();
         if op == op1_start {
             break;
         }
@@ -652,7 +684,7 @@ pub fn path2_contains_path1_outpt(
 }
 
 /// Check if path1 is contained within path2 using Path64 vectors
-/// Direct port from clipper.h line 717 - template Path2ContainsPath1<T>
+/// Direct port from clipper.h line 717 - template `Path2ContainsPath1<T>`
 /// precondition: paths must not intersect, except for transient micro intersections
 pub fn path2_contains_path1(path1: &Path64, path2: &Path64) -> bool {
     let mut pip = PointInPolygonResult::IsOn;
@@ -689,36 +721,31 @@ pub fn build_path64_from_outpt(
     is_open: bool,
     outpt_arena: &[OutPt],
 ) -> Option<Path64> {
-    let next = outpt_arena[op_start].next;
-    if next == op_start || (!is_open && next == outpt_arena[op_start].prev) {
+    let next = outpt_arena[op_start].next_idx();
+    if next == op_start || (!is_open && next == outpt_arena[op_start].prev_idx()) {
         return None;
     }
 
-    let mut path = Path64::new();
+    // counting first is cheaper than regrowing the path as it is built
+    let mut path = Path64::with_capacity(point_count(op_start, outpt_arena));
     let (mut last_pt, mut op2);
 
     if reverse {
         last_pt = outpt_arena[op_start].pt;
-        op2 = outpt_arena[op_start].prev;
+        op2 = outpt_arena[op_start].prev_idx();
     } else {
-        let op_next = outpt_arena[op_start].next;
+        let op_next = outpt_arena[op_start].next_idx();
         last_pt = outpt_arena[op_next].pt;
-        op2 = outpt_arena[op_next].next;
+        op2 = outpt_arena[op_next].next_idx();
         path.push(last_pt);
-        while op2 != outpt_arena[op_start].next {
+        while op2 != outpt_arena[op_start].next_idx() {
             if outpt_arena[op2].pt != last_pt {
                 last_pt = outpt_arena[op2].pt;
                 path.push(last_pt);
             }
-            op2 = outpt_arena[op2].next;
+            op2 = outpt_arena[op2].next_idx();
         }
-        if !is_open
-            && path.len() == 3
-            && is_very_small_triangle(outpt_arena[op_start].next, outpt_arena)
-        {
-            return None;
-        }
-        return if path.len() >= 2 { Some(path) } else { None };
+        return Some(path);
     }
 
     // reverse case
@@ -728,22 +755,14 @@ pub fn build_path64_from_outpt(
             last_pt = outpt_arena[op2].pt;
             path.push(last_pt);
         }
-        op2 = outpt_arena[op2].prev;
+        op2 = outpt_arena[op2].prev_idx();
     }
 
-    if !is_open && path.len() == 3 && is_very_small_triangle(op_start, outpt_arena) {
-        return None;
-    }
-
-    if path.len() >= 2 {
-        Some(path)
-    } else {
-        None
-    }
+    Some(path)
 }
 
 /// Build a PathD from OutPt circular list
-/// Direct port from clipper.engine.cpp BuildPathD (line 3055)
+/// Direct port from clipper.engine.cpp BuildPathD (line 3057)
 pub fn build_path_d_from_outpt(
     op_start: usize,
     reverse: bool,
@@ -751,8 +770,8 @@ pub fn build_path_d_from_outpt(
     outpt_arena: &[OutPt],
     inv_scale: f64,
 ) -> Option<PathD> {
-    let next = outpt_arena[op_start].next;
-    if next == op_start || (!is_open && next == outpt_arena[op_start].prev) {
+    let next = outpt_arena[op_start].next_idx();
+    if next == op_start || (!is_open && next == outpt_arena[op_start].prev_idx()) {
         return None;
     }
 
@@ -761,18 +780,18 @@ pub fn build_path_d_from_outpt(
 
     if reverse {
         last_pt = outpt_arena[op_start].pt;
-        op2 = outpt_arena[op_start].prev;
+        op2 = outpt_arena[op_start].prev_idx();
     } else {
-        let op_next = outpt_arena[op_start].next;
+        let op_next = outpt_arena[op_start].next_idx();
         last_pt = outpt_arena[op_next].pt;
-        op2 = outpt_arena[op_next].next;
+        op2 = outpt_arena[op_next].next_idx();
         path.push(PointD {
             x: last_pt.x as f64 * inv_scale,
             y: last_pt.y as f64 * inv_scale,
             #[cfg(feature = "using_z")]
             z: last_pt.z,
         });
-        while op2 != outpt_arena[op_start].next {
+        while op2 != outpt_arena[op_start].next_idx() {
             if outpt_arena[op2].pt != last_pt {
                 last_pt = outpt_arena[op2].pt;
                 path.push(PointD {
@@ -782,12 +801,17 @@ pub fn build_path_d_from_outpt(
                     z: last_pt.z,
                 });
             }
-            op2 = outpt_arena[op2].next;
+            op2 = outpt_arena[op2].next_idx();
         }
-        if path.len() == 3 && is_very_small_triangle(outpt_arena[op_start].next, outpt_arena) {
+        // clean_collinear judged the closed ones; unlike BuildPath64, C++ drops a very small
+        // triangle from an open path
+        if is_open
+            && path.len() == 3
+            && is_very_small_triangle(outpt_arena[op_start].next_idx(), outpt_arena)
+        {
             return None;
         }
-        return if path.len() >= 2 { Some(path) } else { None };
+        return Some(path);
     }
 
     // reverse case
@@ -807,18 +831,13 @@ pub fn build_path_d_from_outpt(
                 z: last_pt.z,
             });
         }
-        op2 = outpt_arena[op2].prev;
+        op2 = outpt_arena[op2].prev_idx();
     }
 
-    if path.len() == 3 && is_very_small_triangle(op_start, outpt_arena) {
+    if is_open && path.len() == 3 && is_very_small_triangle(op_start, outpt_arena) {
         return None;
     }
-
-    if path.len() >= 2 {
-        Some(path)
-    } else {
-        None
-    }
+    Some(path)
 }
 
 /// Get the last output point for a hot edge
@@ -831,9 +850,9 @@ pub fn get_last_op(
     outpt_arena: &[OutPt],
 ) -> Option<usize> {
     if let Some(or_idx) = active_arena[hot_edge_idx].outrec {
-        let result = outrec_list[or_idx].pts?;
-        if outrec_list[or_idx].front_edge != Some(hot_edge_idx) {
-            Some(outpt_arena[result].next)
+        let result = outrec_list[or_idx].pts()?;
+        if outrec_list[or_idx].front_edge() != Some(hot_edge_idx) {
+            Some(outpt_arena[result].next_idx())
         } else {
             Some(result)
         }
@@ -845,11 +864,11 @@ pub fn get_last_op(
 /// Fix all OutPt outrec references in an OutRec
 /// Direct port from clipper.engine.cpp FixOutRecPts (line 2158)
 pub fn fix_outrec_pts(outrec_idx: usize, outrec_list: &[OutRec], outpt_arena: &mut [OutPt]) {
-    if let Some(pts) = outrec_list[outrec_idx].pts {
+    if let Some(pts) = outrec_list[outrec_idx].pts() {
         let mut op = pts;
         loop {
-            outpt_arena[op].outrec = outrec_idx;
-            op = outpt_arena[op].next;
+            outpt_arena[op].set_outrec(outrec_idx);
+            op = outpt_arena[op].next_idx();
             if op == pts {
                 break;
             }
@@ -883,40 +902,13 @@ pub fn move_splits(outrec_list: &mut [OutRec], from_or: usize, to_or: usize) {
 /// Direct port from clipper.engine.cpp UncoupleOutRec (line 425)
 pub fn uncouple_outrec(e_idx: usize, active_arena: &mut [Active], outrec_list: &mut [OutRec]) {
     if let Some(or_idx) = active_arena[e_idx].outrec {
-        if let Some(fe) = outrec_list[or_idx].front_edge {
+        if let Some(fe) = outrec_list[or_idx].front_edge() {
             active_arena[fe].outrec = None;
         }
-        if let Some(be) = outrec_list[or_idx].back_edge {
+        if let Some(be) = outrec_list[or_idx].back_edge() {
             active_arena[be].outrec = None;
         }
-        outrec_list[or_idx].front_edge = None;
-        outrec_list[or_idx].back_edge = None;
+        outrec_list[or_idx].set_front_edge(None);
+        outrec_list[or_idx].set_back_edge(None);
     }
-}
-
-/// Extract an active from the SEL (sorted edge list)
-/// Direct port from clipper.engine.cpp ExtractFromSEL
-pub fn extract_from_sel(e_idx: usize, active_arena: &mut [Active]) -> Option<usize> {
-    let next = active_arena[e_idx].next_in_sel;
-    if let Some(next_idx) = next {
-        active_arena[next_idx].prev_in_sel = active_arena[e_idx].prev_in_sel;
-    }
-    if let Some(prev_idx) = active_arena[e_idx].prev_in_sel {
-        active_arena[prev_idx].next_in_sel = next;
-    }
-    active_arena[e_idx].prev_in_sel = None;
-    active_arena[e_idx].next_in_sel = None;
-    next
-}
-
-/// Insert tmp before left in SEL
-/// Direct port from clipper.engine.cpp Insert1Before2InSEL
-pub fn insert1_before2_in_sel(tmp_idx: usize, left_idx: usize, active_arena: &mut [Active]) {
-    let prev = active_arena[left_idx].prev_in_sel;
-    active_arena[tmp_idx].prev_in_sel = prev;
-    if let Some(prev_idx) = prev {
-        active_arena[prev_idx].next_in_sel = Some(tmp_idx);
-    }
-    active_arena[tmp_idx].next_in_sel = Some(left_idx);
-    active_arena[left_idx].prev_in_sel = Some(tmp_idx);
 }

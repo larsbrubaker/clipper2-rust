@@ -236,11 +236,14 @@ impl PolyTreeD {
         &self.nodes[0]
     }
 
+    /// Drop all descendants; the root keeps its scale.
+    /// Direct port from clipper.engine.h PolyPathD::Clear
     pub fn clear(&mut self) {
-        self.nodes.clear();
-        let mut root = PolyPathD::new();
-        root.scale = 1.0;
-        self.nodes.push(root);
+        self.nodes.truncate(1);
+        match self.nodes.first_mut() {
+            Some(root) => root.children.clear(),
+            None => self.nodes.push(PolyPathD::new()),
+        }
     }
 
     pub fn set_scale(&mut self, scale: f64) {
@@ -261,11 +264,56 @@ impl PolyTreeD {
         let lvl = self.level(node_idx);
         lvl > 0 && (lvl & 1) == 0
     }
+
+    /// Area of a node and everything below it
+    /// Direct port from clipper.engine.h PolyPathD::Area
+    pub fn area_of(&self, node_idx: usize) -> f64 {
+        let node = &self.nodes[node_idx];
+        node.children
+            .iter()
+            .fold(area(&node.polygon), |a, &child| a + self.area_of(child))
+    }
 }
 
 impl Default for PolyTreeD {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// ============================================================================
+// CleanUpOnExit - cleans up however an execute call exits
+// Direct port from clipper.engine.h ClipperBase::CleanUpOnExit
+// ============================================================================
+
+/// A clipper that owns a `ClipperBase` ([`CleanUpOnExit`] cleans it up).
+/// No C++ counterpart: C++'s guard holds `ClipperBase&`, while Rust's must
+/// borrow the whole clipper so execute can still call its `build_*` functions.
+trait OwnsClipperBase {
+    fn clipper_base(&mut self) -> &mut ClipperBase;
+}
+
+impl OwnsClipperBase for Clipper64 {
+    fn clipper_base(&mut self) -> &mut ClipperBase {
+        &mut self.base
+    }
+}
+
+impl OwnsClipperBase for ClipperD {
+    fn clipper_base(&mut self) -> &mut ClipperBase {
+        &mut self.base
+    }
+}
+
+/// Calls `clean_up` when an execute call returns or unwinds (a z callback can
+/// panic), so a clipper is never left holding the state of an unfinished operation.
+/// Port from clipper.engine.h ClipperBase::CleanUpOnExit; unlike C++, the guard
+/// holds the clipper's only `&mut` borrow, so execute reaches the clipper through it.
+struct CleanUpOnExit<'a, C: OwnsClipperBase>(&'a mut C);
+
+impl<C: OwnsClipperBase> Drop for CleanUpOnExit<'_, C> {
+    fn drop(&mut self) {
+        self.0.clipper_base().clean_up();
     }
 }
 
@@ -294,6 +342,14 @@ impl Clipper64 {
         self.base.z_callback = Some(Box::new(cb));
     }
 
+    /// Remove the z callback, keeping the added paths
+    /// Port from clipper.engine.h Clipper64::SetZCallback(nullptr); unlike C++,
+    /// `set_z_callback` takes a callback by value, so removal is its own method
+    #[cfg(feature = "using_z")]
+    pub fn clear_z_callback(&mut self) {
+        self.base.z_callback = None;
+    }
+
     /// Add subject paths
     pub fn add_subject(&mut self, subjects: &Paths64) {
         self.base.add_paths(subjects, PathType::Subject, false);
@@ -307,6 +363,13 @@ impl Clipper64 {
     /// Add clip paths
     pub fn add_clip(&mut self, clips: &Paths64) {
         self.base.add_paths(clips, PathType::Clip, false);
+    }
+
+    /// Add the paths prepared in `data`
+    /// Copies the vertices, O(vertices): see [`ClipperBase::add_reuseable_data`]
+    /// Port from clipper.engine.h ClipperBase::AddReuseableData
+    pub fn add_reuseable_data(&mut self, data: &ReuseableDataContainer64) {
+        self.base.add_reuseable_data(data);
     }
 
     /// Get error code
@@ -332,6 +395,19 @@ impl Clipper64 {
         self.base.reverse_solution
     }
 
+    /// Ring edge count above which PolyTree nesting indexes a ring for its
+    /// point-in-polygon tests; the output doesn't depend on it. A testing knob:
+    /// high forces brute force, low forces indexing.
+    /// Direct port from clipper.engine.h PipIndexThreshold
+    pub fn set_pip_index_threshold(&mut self, val: usize) {
+        self.base.pip_index_threshold = val;
+    }
+
+    /// Direct port from clipper.engine.h PipIndexThreshold
+    pub fn pip_index_threshold(&self) -> usize {
+        self.base.pip_index_threshold
+    }
+
     /// Clear the clipper
     pub fn clear(&mut self) {
         self.base.clear();
@@ -339,6 +415,11 @@ impl Clipper64 {
 
     /// Execute a clipping operation, returning closed and open paths
     /// Direct port from clipper.engine.h Clipper64::Execute
+    ///
+    /// # Panics
+    /// If it outgrows the [arena limit](crate#arena-limit) of 4,294,967,295
+    /// slots per arena. Outputs are left empty or untouched; the clipper is cleaned up
+    /// and keeps its paths
     pub fn execute(
         &mut self,
         clip_type: ClipType,
@@ -346,20 +427,27 @@ impl Clipper64 {
         solution_closed: &mut Paths64,
         mut solution_open: Option<&mut Paths64>,
     ) -> bool {
+        let clean_up = CleanUpOnExit(self);
+        let this = &mut *clean_up.0;
         solution_closed.clear();
         if let Some(ref mut open) = solution_open {
             open.clear();
         }
 
-        if self.base.execute_internal(clip_type, fill_rule, false) {
-            self.build_paths64(solution_closed, solution_open);
+        if this.base.execute_internal(clip_type, fill_rule, false) {
+            this.build_paths64(solution_closed, solution_open);
         }
-        self.base.clean_up();
-        self.base.succeeded
+
+        this.base.succeeded
     }
 
     /// Execute a clipping operation, returning a polytree and open paths
     /// Direct port from clipper.engine.h Clipper64::Execute (polytree version)
+    ///
+    /// # Panics
+    /// If it outgrows the [arena limit](crate#arena-limit) of 4,294,967,295
+    /// slots per arena. Outputs are left empty or untouched; the clipper is cleaned up
+    /// and keeps its paths
     pub fn execute_tree(
         &mut self,
         clip_type: ClipType,
@@ -367,14 +455,14 @@ impl Clipper64 {
         polytree: &mut PolyTree64,
         open_paths: &mut Paths64,
     ) -> bool {
-        polytree.clear();
-        open_paths.clear();
-
-        if self.base.execute_internal(clip_type, fill_rule, true) {
-            self.build_tree64(polytree, open_paths);
+        let clean_up = CleanUpOnExit(self);
+        let this = &mut *clean_up.0;
+        // build_tree64 clears the outputs, so a failed sweep leaves them alone
+        if this.base.execute_internal(clip_type, fill_rule, true) {
+            this.build_tree64(polytree, open_paths);
         }
-        self.base.clean_up();
-        self.base.succeeded
+
+        this.base.succeeded
     }
 
     /// Build output paths from outrec list
@@ -382,34 +470,38 @@ impl Clipper64 {
     fn build_paths64(
         &mut self,
         solution_closed: &mut Paths64,
-        solution_open: Option<&mut Paths64>,
+        mut solution_open: Option<&mut Paths64>,
     ) {
         solution_closed.clear();
         solution_closed.reserve(self.base.outrec_list.len());
-
-        let mut open_paths = Vec::new();
+        if let Some(open) = solution_open.as_deref_mut() {
+            open.clear();
+            open.reserve(self.base.outrec_list.len());
+        }
 
         let mut i = 0;
         while i < self.base.outrec_list.len() {
-            if self.base.outrec_list[i].pts.is_none() {
+            if self.base.outrec_list[i].pts().is_none() {
                 i += 1;
                 continue;
             }
 
             if self.base.outrec_list[i].is_open {
-                let op = self.base.outrec_list[i].pts.unwrap();
+                let op = self.base.outrec_list[i].pts().unwrap();
                 if let Some(path) = build_path64_from_outpt(
                     op,
                     self.base.reverse_solution,
                     true,
                     &self.base.outpt_arena,
                 ) {
-                    open_paths.push(path);
+                    if let Some(open) = solution_open.as_deref_mut() {
+                        open.push(path);
+                    }
                 }
             } else {
                 self.base.clean_collinear(i);
-                if self.base.outrec_list[i].pts.is_some() {
-                    let op = self.base.outrec_list[i].pts.unwrap();
+                if self.base.outrec_list[i].pts().is_some() {
+                    let op = self.base.outrec_list[i].pts().unwrap();
                     if let Some(path) = build_path64_from_outpt(
                         op,
                         self.base.reverse_solution,
@@ -421,10 +513,6 @@ impl Clipper64 {
                 }
             }
             i += 1;
-        }
-
-        if let Some(open) = solution_open {
-            *open = open_paths;
         }
     }
 
@@ -439,13 +527,13 @@ impl Clipper64 {
 
         let mut i = 0;
         while i < self.base.outrec_list.len() {
-            if self.base.outrec_list[i].pts.is_none() {
+            if self.base.outrec_list[i].pts().is_none() {
                 i += 1;
                 continue;
             }
 
             if self.base.outrec_list[i].is_open {
-                let op = self.base.outrec_list[i].pts.unwrap();
+                let op = self.base.outrec_list[i].pts().unwrap();
                 if let Some(path) = build_path64_from_outpt(
                     op,
                     self.base.reverse_solution,
@@ -472,12 +560,20 @@ impl Default for Clipper64 {
     }
 }
 
-/// Double-precision polygon clipper that scales to int64 internally
+/// Double-precision polygon clipper that scales to int64 internally. Input coordinates
+/// must be finite (see `scale_paths`)
 /// Direct port from clipper.engine.h line 520
 pub struct ClipperD {
     pub base: ClipperBase,
     scale: f64,
     inv_scale: f64,
+}
+
+/// Precision 2, the default argument of clipper.engine.h ClipperD(int precision = 2)
+impl Default for ClipperD {
+    fn default() -> Self {
+        Self::new(2)
+    }
 }
 
 impl ClipperD {
@@ -486,8 +582,10 @@ impl ClipperD {
         let mut error_code = 0;
         check_precision_range(&mut prec, &mut error_code);
 
-        // Set the scale to a power of double's radix (2)
-        let scale = 2.0f64.powi(((10.0f64.powi(prec)).log2().floor() as i32) + 1);
+        // Set the scale to a power of double's radix (2): pow(radix, ilogb(pow(10, prec)) + 1).
+        // ilogb is the unbiased exponent, exact here since 10^prec, prec in -8..=8, is normal.
+        let ilogb = ((10f64.powf(f64::from(prec)).to_bits() >> 52) & 0x7ff) as i32 - 1023;
+        let scale = 2f64.powf(f64::from(ilogb + 1));
         let inv_scale = 1.0 / scale;
 
         let mut base = ClipperBase::new();
@@ -530,6 +628,14 @@ impl ClipperD {
         }));
     }
 
+    /// Remove the z callback, keeping the added paths
+    /// Port from clipper.engine.h ClipperD::SetZCallback(nullptr); unlike C++,
+    /// `set_z_callback` takes a callback by value, so removal is its own method
+    #[cfg(feature = "using_z")]
+    pub fn clear_z_callback(&mut self) {
+        self.base.z_callback = None;
+    }
+
     /// Add subject paths (double precision)
     pub fn add_subject(&mut self, subjects: &PathsD) {
         let scaled: Paths64 =
@@ -554,6 +660,14 @@ impl ClipperD {
         self.base.add_paths(&scaled, PathType::Clip, false);
     }
 
+    /// Add the paths prepared in `data`, whose integer coordinates
+    /// are taken as already scaled
+    /// Copies the vertices, O(vertices): see [`ClipperBase::add_reuseable_data`]
+    /// Port from clipper.engine.h ClipperBase::AddReuseableData
+    pub fn add_reuseable_data(&mut self, data: &ReuseableDataContainer64) {
+        self.base.add_reuseable_data(data);
+    }
+
     pub fn error_code(&self) -> i32 {
         self.base.error_code
     }
@@ -574,32 +688,54 @@ impl ClipperD {
         self.base.reverse_solution
     }
 
+    /// Ring edge count above which PolyTree nesting indexes a ring for its
+    /// point-in-polygon tests; the output doesn't depend on it. A testing knob:
+    /// high forces brute force, low forces indexing.
+    /// Direct port from clipper.engine.h PipIndexThreshold
+    pub fn set_pip_index_threshold(&mut self, val: usize) {
+        self.base.pip_index_threshold = val;
+    }
+
+    /// Direct port from clipper.engine.h PipIndexThreshold
+    pub fn pip_index_threshold(&self) -> usize {
+        self.base.pip_index_threshold
+    }
+
     pub fn clear(&mut self) {
         self.base.clear();
     }
 
     /// Execute a clipping operation with double-precision paths
     /// Direct port from clipper.engine.h ClipperD::Execute
+    ///
+    /// # Panics
+    /// If it outgrows the [arena limit](crate#arena-limit) of 4,294,967,295
+    /// slots per arena. Outputs are left empty or untouched; the clipper is cleaned up
+    /// and keeps its paths
     pub fn execute(
         &mut self,
         clip_type: ClipType,
         fill_rule: FillRule,
         solution_closed: &mut PathsD,
-        mut solution_open: Option<&mut PathsD>,
+        solution_open: Option<&mut PathsD>,
     ) -> bool {
-        solution_closed.clear();
-        if let Some(ref mut open) = solution_open {
-            open.clear();
+        let clean_up = CleanUpOnExit(self);
+        let this = &mut *clean_up.0;
+
+        // build_paths_d clears the outputs, so a failed sweep leaves them alone
+        if this.base.execute_internal(clip_type, fill_rule, false) {
+            this.build_paths_d(solution_closed, solution_open);
         }
 
-        if self.base.execute_internal(clip_type, fill_rule, false) {
-            self.build_paths_d(solution_closed, solution_open);
-        }
-        self.base.clean_up();
-        self.base.succeeded
+        this.base.succeeded
     }
 
     /// Execute returning polytree with double-precision
+    ///
+    /// # Panics
+    /// If it outgrows the [arena limit](crate#arena-limit) of 4,294,967,295
+    /// slots per arena. Outputs are left empty or untouched; the clipper is cleaned up
+    /// and keeps its paths
     pub fn execute_tree(
         &mut self,
         clip_type: ClipType,
@@ -607,33 +743,39 @@ impl ClipperD {
         polytree: &mut PolyTreeD,
         open_paths: &mut PathsD,
     ) -> bool {
-        polytree.clear();
-        open_paths.clear();
+        let clean_up = CleanUpOnExit(self);
+        let this = &mut *clean_up.0;
 
-        if self.base.execute_internal(clip_type, fill_rule, true) {
-            self.build_tree_d(polytree, open_paths);
+        if this.base.execute_internal(clip_type, fill_rule, true) {
+            this.build_tree_d(polytree, open_paths);
         }
-        self.base.clean_up();
-        self.base.succeeded
+
+        this.base.succeeded
     }
 
     /// Build output paths for double-precision
     /// Direct port from clipper.engine.cpp ClipperD::BuildPathsD (line 3101)
-    fn build_paths_d(&mut self, solution_closed: &mut PathsD, solution_open: Option<&mut PathsD>) {
+    fn build_paths_d(
+        &mut self,
+        solution_closed: &mut PathsD,
+        mut solution_open: Option<&mut PathsD>,
+    ) {
         solution_closed.clear();
         solution_closed.reserve(self.base.outrec_list.len());
-
-        let mut open_paths = Vec::new();
+        if let Some(open) = solution_open.as_deref_mut() {
+            open.clear();
+            open.reserve(self.base.outrec_list.len());
+        }
 
         let mut i = 0;
         while i < self.base.outrec_list.len() {
-            if self.base.outrec_list[i].pts.is_none() {
+            if self.base.outrec_list[i].pts().is_none() {
                 i += 1;
                 continue;
             }
 
             if self.base.outrec_list[i].is_open {
-                let op = self.base.outrec_list[i].pts.unwrap();
+                let op = self.base.outrec_list[i].pts().unwrap();
                 if let Some(path) = build_path_d_from_outpt(
                     op,
                     self.base.reverse_solution,
@@ -641,12 +783,14 @@ impl ClipperD {
                     &self.base.outpt_arena,
                     self.inv_scale,
                 ) {
-                    open_paths.push(path);
+                    if let Some(open) = solution_open.as_deref_mut() {
+                        open.push(path);
+                    }
                 }
             } else {
                 self.base.clean_collinear(i);
-                if self.base.outrec_list[i].pts.is_some() {
-                    let op = self.base.outrec_list[i].pts.unwrap();
+                if self.base.outrec_list[i].pts().is_some() {
+                    let op = self.base.outrec_list[i].pts().unwrap();
                     if let Some(path) = build_path_d_from_outpt(
                         op,
                         self.base.reverse_solution,
@@ -660,10 +804,6 @@ impl ClipperD {
             }
             i += 1;
         }
-
-        if let Some(open) = solution_open {
-            *open = open_paths;
-        }
     }
 
     /// Build polytree for double-precision
@@ -676,19 +816,15 @@ impl ClipperD {
             open_paths.reserve(self.base.outrec_list.len());
         }
 
-        // Build a PolyTree64 internally, then convert to PolyTreeD
-        // This matches the C++ approach where RecursiveCheckOwners works with Path64
-        let mut polytree64 = PolyTree64::new();
-
         let mut i = 0;
         while i < self.base.outrec_list.len() {
-            if self.base.outrec_list[i].pts.is_none() {
+            if self.base.outrec_list[i].pts().is_none() {
                 i += 1;
                 continue;
             }
 
             if self.base.outrec_list[i].is_open {
-                let op = self.base.outrec_list[i].pts.unwrap();
+                let op = self.base.outrec_list[i].pts().unwrap();
                 if let Some(path) = build_path_d_from_outpt(
                     op,
                     self.base.reverse_solution,
@@ -703,37 +839,12 @@ impl ClipperD {
             }
 
             if self.base.check_bounds(i) {
-                self.base.recursive_check_owners(i, &mut polytree64);
+                self.base
+                    .recursive_check_owners_into(i, &mut |parent, path| {
+                        polytree.add_child_from_path64(parent, path)
+                    });
             }
             i += 1;
-        }
-
-        // Convert PolyTree64 to PolyTreeD by scaling all paths
-        self.convert_polytree64_to_d(&polytree64, polytree);
-    }
-
-    /// Convert a PolyTree64 to PolyTreeD by scaling all paths
-    fn convert_polytree64_to_d(&self, src: &PolyTree64, dst: &mut PolyTreeD) {
-        dst.clear();
-        dst.set_scale(self.inv_scale);
-        // Recursively convert nodes, skipping the root (index 0)
-        let root_children = src.nodes[0].children.clone();
-        for &child_idx in &root_children {
-            Self::convert_polypath64_node(src, child_idx, 0, dst);
-        }
-    }
-
-    fn convert_polypath64_node(
-        src: &PolyTree64,
-        src_idx: usize,
-        dst_parent: usize,
-        dst: &mut PolyTreeD,
-    ) {
-        let src_node = &src.nodes[src_idx];
-        let dst_idx = dst.add_child_from_path64(dst_parent, &src_node.polygon);
-        let children = src_node.children.clone();
-        for &child_idx in &children {
-            Self::convert_polypath64_node(src, child_idx, dst_idx, dst);
         }
     }
 }

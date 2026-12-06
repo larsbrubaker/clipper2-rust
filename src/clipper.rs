@@ -32,6 +32,10 @@ use num_traits::Num;
 
 /// Perform a boolean operation on Paths64.
 /// Direct port from clipper.h BooleanOp (Paths64 overload).
+///
+/// # Panics
+/// If one execution outgrows the [arena limit](crate#arena-limit) of
+/// 4,294,967,295 slots per arena
 pub fn boolean_op_64(
     clip_type: ClipType,
     fill_rule: FillRule,
@@ -48,6 +52,10 @@ pub fn boolean_op_64(
 
 /// Perform a boolean operation on Paths64 with PolyTree64 output.
 /// Direct port from clipper.h BooleanOp (PolyTree64 overload).
+///
+/// # Panics
+/// If one execution outgrows the [arena limit](crate#arena-limit) of
+/// 4,294,967,295 slots per arena
 pub fn boolean_op_tree_64(
     clip_type: ClipType,
     fill_rule: FillRule,
@@ -64,6 +72,10 @@ pub fn boolean_op_tree_64(
 
 /// Perform a boolean operation on PathsD.
 /// Direct port from clipper.h BooleanOp (PathsD overload).
+///
+/// # Panics
+/// If one execution outgrows the [arena limit](crate#arena-limit) of
+/// 4,294,967,295 slots per arena
 pub fn boolean_op_d(
     clip_type: ClipType,
     fill_rule: FillRule,
@@ -87,6 +99,10 @@ pub fn boolean_op_d(
 
 /// Perform a boolean operation on PathsD with PolyTreeD output.
 /// Direct port from clipper.h BooleanOp (PolyTreeD overload).
+///
+/// # Panics
+/// If one execution outgrows the [arena limit](crate#arena-limit) of
+/// 4,294,967,295 slots per arena
 pub fn boolean_op_tree_d(
     clip_type: ClipType,
     fill_rule: FillRule,
@@ -115,12 +131,20 @@ pub fn boolean_op_tree_d(
 
 /// Compute the intersection of subjects and clips (Paths64).
 /// Direct port from clipper.h Intersect.
+///
+/// # Panics
+/// If one execution outgrows the [arena limit](crate#arena-limit) of
+/// 4,294,967,295 slots per arena
 pub fn intersect_64(subjects: &Paths64, clips: &Paths64, fill_rule: FillRule) -> Paths64 {
     boolean_op_64(ClipType::Intersection, fill_rule, subjects, clips)
 }
 
 /// Compute the intersection of subjects and clips (PathsD).
 /// Direct port from clipper.h Intersect (PathsD overload).
+///
+/// # Panics
+/// If one execution outgrows the [arena limit](crate#arena-limit) of
+/// 4,294,967,295 slots per arena
 pub fn intersect_d(
     subjects: &PathsD,
     clips: &PathsD,
@@ -142,18 +166,30 @@ pub fn intersect_d(
 
 /// Compute the union of subjects and clips (Paths64).
 /// Direct port from clipper.h Union.
+///
+/// # Panics
+/// If one execution outgrows the [arena limit](crate#arena-limit) of
+/// 4,294,967,295 slots per arena
 pub fn union_64(subjects: &Paths64, clips: &Paths64, fill_rule: FillRule) -> Paths64 {
     boolean_op_64(ClipType::Union, fill_rule, subjects, clips)
 }
 
 /// Compute the union of subjects and clips (PathsD).
 /// Direct port from clipper.h Union (PathsD overload).
+///
+/// # Panics
+/// If one execution outgrows the [arena limit](crate#arena-limit) of
+/// 4,294,967,295 slots per arena
 pub fn union_d(subjects: &PathsD, clips: &PathsD, fill_rule: FillRule, precision: i32) -> PathsD {
     boolean_op_d(ClipType::Union, fill_rule, subjects, clips, precision)
 }
 
 /// Compute the union of subjects only (no clips) (Paths64).
 /// Direct port from clipper.h Union (subjects-only overload).
+///
+/// # Panics
+/// If one execution outgrows the [arena limit](crate#arena-limit) of
+/// 4,294,967,295 slots per arena
 pub fn union_subjects_64(subjects: &Paths64, fill_rule: FillRule) -> Paths64 {
     let mut result = Paths64::new();
     let mut clipper = Clipper64::new();
@@ -164,6 +200,10 @@ pub fn union_subjects_64(subjects: &Paths64, fill_rule: FillRule) -> Paths64 {
 
 /// Compute the union of subjects only (no clips) (PathsD).
 /// Direct port from clipper.h Union (subjects-only PathsD overload).
+///
+/// # Panics
+/// If one execution outgrows the [arena limit](crate#arena-limit) of
+/// 4,294,967,295 slots per arena
 pub fn union_subjects_d(subjects: &PathsD, fill_rule: FillRule, precision: i32) -> PathsD {
     let mut result = PathsD::new();
     let mut error_code = 0;
@@ -184,12 +224,20 @@ pub fn union_subjects_d(subjects: &PathsD, fill_rule: FillRule, precision: i32) 
 
 /// Compute the difference of subjects minus clips (Paths64).
 /// Direct port from clipper.h Difference.
+///
+/// # Panics
+/// If one execution outgrows the [arena limit](crate#arena-limit) of
+/// 4,294,967,295 slots per arena
 pub fn difference_64(subjects: &Paths64, clips: &Paths64, fill_rule: FillRule) -> Paths64 {
     boolean_op_64(ClipType::Difference, fill_rule, subjects, clips)
 }
 
 /// Compute the difference of subjects minus clips (PathsD).
 /// Direct port from clipper.h Difference (PathsD overload).
+///
+/// # Panics
+/// If one execution outgrows the [arena limit](crate#arena-limit) of
+/// 4,294,967,295 slots per arena
 pub fn difference_d(
     subjects: &PathsD,
     clips: &PathsD,
@@ -205,12 +253,20 @@ pub fn difference_d(
 
 /// Compute the symmetric difference (Xor) of subjects and clips (Paths64).
 /// Direct port from clipper.h Xor.
+///
+/// # Panics
+/// If one execution outgrows the [arena limit](crate#arena-limit) of
+/// 4,294,967,295 slots per arena
 pub fn xor_64(subjects: &Paths64, clips: &Paths64, fill_rule: FillRule) -> Paths64 {
     boolean_op_64(ClipType::Xor, fill_rule, subjects, clips)
 }
 
 /// Compute the symmetric difference (Xor) of subjects and clips (PathsD).
 /// Direct port from clipper.h Xor (PathsD overload).
+///
+/// # Panics
+/// If one execution outgrows the [arena limit](crate#arena-limit) of
+/// 4,294,967,295 slots per arena
 pub fn xor_d(subjects: &PathsD, clips: &PathsD, fill_rule: FillRule, precision: i32) -> PathsD {
     boolean_op_d(ClipType::Xor, fill_rule, subjects, clips, precision)
 }
@@ -221,6 +277,10 @@ pub fn xor_d(subjects: &PathsD, clips: &PathsD, fill_rule: FillRule, precision: 
 
 /// Inflate (or deflate) paths by a delta amount (Paths64).
 /// Direct port from clipper.h InflatePaths.
+///
+/// # Panics
+/// If one execution outgrows the [arena limit](crate#arena-limit) of
+/// 4,294,967,295 slots per arena
 pub fn inflate_paths_64(
     paths: &Paths64,
     delta: f64,
@@ -229,9 +289,6 @@ pub fn inflate_paths_64(
     miter_limit: f64,
     arc_tolerance: f64,
 ) -> Paths64 {
-    if delta == 0.0 {
-        return paths.clone();
-    }
     let mut clip_offset = ClipperOffset::new(miter_limit, arc_tolerance, false, false);
     clip_offset.add_paths(paths, jt, et);
     let mut solution = Paths64::new();
@@ -239,8 +296,13 @@ pub fn inflate_paths_64(
     solution
 }
 
-/// Inflate (or deflate) paths by a delta amount (PathsD).
+/// Inflate (or deflate) paths by a delta amount (PathsD). Input coordinates must be finite
+/// (see `scale_paths`).
 /// Direct port from clipper.h InflatePaths (PathsD overload).
+///
+/// # Panics
+/// If one execution outgrows the [arena limit](crate#arena-limit) of
+/// 4,294,967,295 slots per arena
 pub fn inflate_paths_d(
     paths: &PathsD,
     delta: f64,
@@ -253,13 +315,10 @@ pub fn inflate_paths_d(
     let mut error_code = 0;
     let mut prec = precision;
     check_precision_range(&mut prec, &mut error_code);
-    if delta == 0.0 {
-        return paths.clone();
-    }
     if error_code != 0 {
         return PathsD::new();
     }
-    let scale = 10f64.powi(precision);
+    let scale = 10f64.powf(f64::from(precision));
     let mut clip_offset = ClipperOffset::new(miter_limit, arc_tolerance * scale, false, false);
     let scaled_paths: Paths64 = scale_paths(paths, scale, scale, &mut error_code);
     if error_code != 0 {
@@ -342,7 +401,7 @@ pub fn rect_clip_d(rect: &RectD, paths: &PathsD, precision: i32) -> PathsD {
     if error_code != 0 {
         return PathsD::new();
     }
-    let scale = 10f64.powi(precision);
+    let scale = 10f64.powf(f64::from(precision));
     let r: Rect64 = scale_rect(rect, scale);
     let mut rc = RectClip64::new(r);
     let pp: Paths64 = scale_paths(paths, scale, scale, &mut error_code);
@@ -391,7 +450,7 @@ pub fn rect_clip_lines_d(rect: &RectD, lines: &PathsD, precision: i32) -> PathsD
     if error_code != 0 {
         return PathsD::new();
     }
-    let scale = 10f64.powi(precision);
+    let scale = 10f64.powf(f64::from(precision));
     let r: Rect64 = scale_rect(rect, scale);
     let mut rcl = RectClipLines64::new(r);
     let p: Paths64 = scale_paths(lines, scale, scale, &mut error_code);
@@ -428,10 +487,7 @@ pub struct PolyFace64 {
 
 /// Helper: recursively collect paths from a PolyPath64 node.
 fn poly_path_to_paths64(tree: &PolyTree64, node_idx: usize, paths: &mut Paths64) {
-    let polygon = tree.nodes[node_idx].polygon().clone();
-    if !polygon.is_empty() {
-        paths.push(polygon);
-    }
+    paths.push(tree.nodes[node_idx].polygon().clone());
     for &child_idx in tree.nodes[node_idx].children() {
         poly_path_to_paths64(tree, child_idx, paths);
     }
@@ -439,10 +495,7 @@ fn poly_path_to_paths64(tree: &PolyTree64, node_idx: usize, paths: &mut Paths64)
 
 /// Helper: recursively collect paths from a PolyPathD node.
 fn poly_path_to_paths_d(tree: &PolyTreeD, node_idx: usize, paths: &mut PathsD) {
-    let polygon = tree.nodes[node_idx].polygon().clone();
-    if !polygon.is_empty() {
-        paths.push(polygon);
-    }
+    paths.push(tree.nodes[node_idx].polygon().clone());
     for &child_idx in tree.nodes[node_idx].children() {
         poly_path_to_paths_d(tree, child_idx, paths);
     }
@@ -689,7 +742,7 @@ pub fn trim_collinear_d(path: &PathD, precision: i32, is_open_path: bool) -> Pat
     if error_code != 0 {
         return PathD::new();
     }
-    let scale = 10f64.powi(precision);
+    let scale = 10f64.powf(f64::from(precision));
     let p: Path64 = scale_path(path, scale, scale, &mut error_code);
     if error_code != 0 {
         return PathD::new();
@@ -817,11 +870,13 @@ where
     loop {
         if dist_sqr[curr] > eps_sqr {
             let start = curr;
+            // C++ do-while: continue only while distSqr > epsSqr, so a NaN distance stops the scan
             loop {
                 curr = get_next(curr, high, &flags);
-                if curr == start || dist_sqr[curr] <= eps_sqr {
-                    break;
+                if curr != start && dist_sqr[curr] > eps_sqr {
+                    continue;
                 }
+                break;
             }
             if curr == start {
                 break;
@@ -834,13 +889,14 @@ where
             break;
         }
 
+        // flag for removal the smaller of adjacent 'distances'
         let prior2;
         let prior_for_update;
         if dist_sqr[next] < dist_sqr[curr] {
+            prior2 = prior;
             prior_for_update = curr;
             curr = next;
             next = get_next(next, high, &flags);
-            prior2 = get_prior(prior_for_update, high, &flags);
         } else {
             prior_for_update = prior;
             prior2 = get_prior(prior, high, &flags);
@@ -889,9 +945,13 @@ where
 // Ramer-Douglas-Peucker
 // ============================================================================
 
-/// Recursive helper for Ramer-Douglas-Peucker algorithm.
+/// Recursive step of Ramer-Douglas-Peucker: set the flags of the points between
+/// `begin` and `end` to keep, and clear those of trailing copies of `path[begin]`.
+/// The caller must ensure `begin <= end < path.len()`, `flags.len() > end` and an
+/// `eps_sqrd` that is neither negative nor NaN. As in C++, none of this is checked:
+/// otherwise the call may panic, do nothing, or recurse without end.
 /// Direct port from clipper.h RDP.
-fn rdp<T>(path: &Path<T>, begin: usize, end: usize, eps_sqrd: f64, flags: &mut Vec<bool>)
+pub fn rdp<T>(path: &Path<T>, begin: usize, end: usize, eps_sqrd: f64, flags: &mut [bool])
 where
     T: Copy + ToF64 + PartialEq,
 {

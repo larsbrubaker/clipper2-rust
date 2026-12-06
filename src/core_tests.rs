@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn test_get_segment_intersect_pt_basic() {
+fn test_get_line_intersect_pt_basic() {
     let p1 = Point64::new(0, 0);
     let p2 = Point64::new(10, 10);
     let p3 = Point64::new(0, 10);
@@ -9,14 +9,14 @@ fn test_get_segment_intersect_pt_basic() {
     let mut ip = Point64::new(0, 0);
 
     // Crossing lines should intersect at (5, 5)
-    let result = get_segment_intersect_pt(p1, p2, p3, p4, &mut ip);
+    let result = get_line_intersect_pt(p1, p2, p3, p4, &mut ip);
     assert!(result);
     assert_eq!(ip.x, 5);
     assert_eq!(ip.y, 5);
 }
 
 #[test]
-fn test_get_segment_intersect_pt_parallel() {
+fn test_get_line_intersect_pt_parallel() {
     let p1 = Point64::new(0, 0);
     let p2 = Point64::new(10, 0);
     let p3 = Point64::new(0, 5);
@@ -24,12 +24,12 @@ fn test_get_segment_intersect_pt_parallel() {
     let mut ip = Point64::new(0, 0);
 
     // Parallel lines should not intersect
-    let result = get_segment_intersect_pt(p1, p2, p3, p4, &mut ip);
+    let result = get_line_intersect_pt(p1, p2, p3, p4, &mut ip);
     assert!(!result);
 }
 
 #[test]
-fn test_get_segment_intersect_pt_endpoint() {
+fn test_get_line_intersect_pt_endpoint() {
     let p1 = Point64::new(0, 0);
     let p2 = Point64::new(10, 0);
     let p3 = Point64::new(0, 0);
@@ -37,10 +37,24 @@ fn test_get_segment_intersect_pt_endpoint() {
     let mut ip = Point64::new(0, 0);
 
     // Lines that meet at endpoint should return endpoint
-    let result = get_segment_intersect_pt(p1, p2, p3, p4, &mut ip);
+    let result = get_line_intersect_pt(p1, p2, p3, p4, &mut ip);
     assert!(result);
     assert_eq!(ip.x, 0);
     assert_eq!(ip.y, 0);
+}
+
+// C++ takes the endpoints by reference: GetLineIntersectPt(a, b, c, d, b) overwrites 'b'
+// with the rounded crossing before the snap reads it and returns (1, 0). Rust passes the
+// endpoint by value, so the same call matches C++ with a distinct output.
+#[test]
+fn test_get_line_intersect_pt_output_is_also_an_end() {
+    let a = Point64::new(0, 0);
+    let mut b = Point64::new(8, 1);
+    let c = Point64::new(-12, 2);
+    let d = Point64::new(8, -1);
+
+    assert!(get_line_intersect_pt(a, b, c, d, &mut b));
+    assert_eq!(b, Point64::new(0, 0));
 }
 
 #[test]
@@ -1997,6 +2011,30 @@ fn test_cross_product_sign_large_values() {
 }
 
 #[test]
+fn test_cross_product_sign_narrow_matches_wide_at_range_extremes() {
+    // the twist scan passes in-range points, those points doubled, and q within
+    // the doubled range
+    let max = constants::MAX_COORD;
+    let coords = [-2 * max, -max, 1 - max, -1, 0, 1, max - 1, max, 2 * max];
+    let points: Vec<Point64> = coords
+        .iter()
+        .flat_map(|&x| coords.iter().map(move |&y| Point64::new(x, y)))
+        .collect();
+
+    for &a in &points {
+        for &b in &points {
+            for &c in &points {
+                assert_eq!(
+                    cross_product_sign_narrow(a, b, c),
+                    cross_product_sign(a, b, c),
+                    "{a:?} {b:?} {c:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn test_cross_product_sign_consistency_with_cross_product() {
     // Verify sign matches the floating-point cross product
     let test_cases = [
@@ -2211,7 +2249,7 @@ fn test_nearbyint_f64_basic() {
 }
 
 /// Asserts that `nearbyint_f64(x)` has the bits of `expected`, so that the
-/// sign of zero is checked too, or is NaN when `expected` is NaN.
+/// sign of zero and of infinity is checked too, or is NaN when `expected` is NaN.
 fn assert_nearbyint_is(x: f64, expected: f64) {
     let actual = nearbyint_f64(x);
     if expected.is_nan() {
@@ -2232,11 +2270,15 @@ fn assert_nearbyint_is(x: f64, expected: f64) {
 /// the result another way: a finite `x` gives an integer `r` with the sign of
 /// `x`, within 0.5 of `x` and at most 1 from `x.trunc()`; at an exact tie `r`
 /// is even, and otherwise `r` is what `f64::round` (half away from zero)
-/// gives. A non-finite `x` gives NaN.
+/// gives. An infinite `x` is returned unchanged, and NaN gives NaN.
 fn assert_nearbyint_properties(x: f64) {
     let r = nearbyint_f64(x);
-    if !x.is_finite() {
+    if x.is_nan() {
         assert!(r.is_nan(), "nearbyint_f64({x:e}) = {r:e}, expected NaN");
+        return;
+    }
+    if x.is_infinite() {
+        assert_eq!(r, x, "nearbyint_f64({x:e}) = {r:e}");
         return;
     }
     assert_eq!(
@@ -2330,9 +2372,9 @@ fn test_nearbyint_f64_known_values() {
         (-5e-324, -0.0),
         (f64::MIN_POSITIVE, 0.0),
         (-f64::MIN_POSITIVE, -0.0),
-        // Non-finite input gives NaN (see `nearbyint_f64`)
-        (f64::INFINITY, f64::NAN),
-        (f64::NEG_INFINITY, f64::NAN),
+        // Infinities are returned unchanged, NaN stays NaN
+        (f64::INFINITY, f64::INFINITY),
+        (f64::NEG_INFINITY, f64::NEG_INFINITY),
         (f64::NAN, f64::NAN),
     ] {
         assert_nearbyint_is(x, expected);
@@ -2425,4 +2467,50 @@ fn test_segments_intersect_parametric_endpoint_touching() {
         segments_intersect(seg1a, seg1b, seg2a, seg2b, true),
         "Inclusive should return true for endpoint touching"
     );
+}
+
+#[test]
+#[allow(deprecated)]
+fn test_segment_intersect_pt_aliases() {
+    let (a, b) = (Point64::new(0, 0), Point64::new(10, 10));
+    let (c, d) = (Point64::new(0, 10), Point64::new(10, 0));
+    let mut ip = Point64::new(0, 0);
+    assert!(get_segment_intersect_pt(a, b, c, d, &mut ip));
+    assert_eq!(ip, Point64::new(5, 5));
+    let p = |x: f64, y: f64| PointD::new(x, y);
+    let mut ipd = p(0.0, 0.0);
+    assert!(get_segment_intersect_pt_d(
+        p(0.0, 0.0),
+        p(10.0, 10.0),
+        p(0.0, 10.0),
+        p(10.0, 0.0),
+        &mut ipd
+    ));
+    assert_eq!(ipd, p(5.0, 5.0));
+}
+
+/// The two examples in the GetLineIntersectPt docs
+#[test]
+fn test_line_intersect_doc_examples() {
+    let big = 1i64 << 60;
+    let mut ip = Point64::new(41, 42);
+    assert!(get_line_intersect_pt(
+        Point64::new(-256, 0),
+        Point64::new(1, 0),
+        Point64::new(big, big),
+        Point64::new(-1024, -1024),
+        &mut ip
+    ));
+    assert_eq!(ip, Point64::new(1, 0));
+
+    let h = 1e200;
+    let mut ip = PointD::new(41.0, 42.0);
+    assert!(get_line_intersect_pt_d(
+        PointD::new(0.0, 0.0),
+        PointD::new(2.0 * h, 2.0 * h),
+        PointD::new(0.0, h),
+        PointD::new(2.0 * h, 1.5 * h),
+        &mut ip
+    ));
+    assert!(ip.x.is_nan() && ip.y.is_nan());
 }

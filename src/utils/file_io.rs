@@ -26,13 +26,13 @@ pub fn file_exists(filename: &str) -> bool {
 // Internal parsing helpers
 // ============================================================================
 
-/// Parse an i64 integer from a string iterator position.
-/// Direct port from C++ `GetInt()`.
+/// Parse an i64 integer from a position in a line of bytes.
+/// Port from C++ `GetInt()`; unlike C++, where the overflow is undefined, a
+/// value outside the i64 range fails to parse.
 ///
 /// Skips leading whitespace, parses an optional sign and digits,
 /// then skips trailing whitespace and an optional comma.
-fn get_int(s: &str, pos: &mut usize) -> Option<i64> {
-    let bytes = s.as_bytes();
+fn get_int(bytes: &[u8], pos: &mut usize) -> Option<i64> {
     let len = bytes.len();
 
     // Skip leading whitespace
@@ -43,22 +43,22 @@ fn get_int(s: &str, pos: &mut usize) -> Option<i64> {
         return None;
     }
 
-    let is_neg = bytes[*pos] == b'-';
-    if is_neg {
+    let sign = *pos;
+    if bytes[*pos] == b'-' {
         *pos += 1;
     }
 
     let start = *pos;
-    let mut value: i64 = 0;
-
-    while *pos < len && bytes[*pos] >= b'0' && bytes[*pos] <= b'9' {
-        value = value * 10 + (bytes[*pos] - b'0') as i64;
+    while *pos < len && bytes[*pos].is_ascii_digit() {
         *pos += 1;
     }
 
     if *pos == start {
         return None; // no digits found
     }
+    // parsed with its sign, as i64::MIN has no positive counterpart
+    let token = std::str::from_utf8(&bytes[sign..*pos]).ok()?;
+    let value: i64 = token.parse().ok()?;
 
     // Trim trailing whitespace
     while *pos < len && bytes[*pos] == b' ' {
@@ -69,15 +69,12 @@ fn get_int(s: &str, pos: &mut usize) -> Option<i64> {
         *pos += 1;
     }
 
-    if is_neg {
-        value = -value;
-    }
     Some(value)
 }
 
 /// Parse a line of integer coordinate pairs into a Path64.
 /// Direct port from C++ `GetPath()`.
-fn get_path(line: &str) -> Option<Path64> {
+fn get_path(line: &[u8]) -> Option<Path64> {
     let mut path = Path64::new();
     let mut pos = 0;
 
@@ -93,29 +90,6 @@ fn get_path(line: &str) -> Option<Path64> {
         None
     } else {
         Some(path)
-    }
-}
-
-/// Read consecutive path lines from a buffered reader until a non-path line.
-/// Direct port from C++ `GetPaths()`.
-fn get_paths(reader: &mut BufReader<fs::File>, paths: &mut Paths64) -> io::Result<Option<String>> {
-    let mut line = String::new();
-    loop {
-        let pos_before = reader.stream_position()?;
-        line.clear();
-        let bytes_read = reader.read_line(&mut line)?;
-        if bytes_read == 0 {
-            return Ok(None); // EOF
-        }
-
-        let trimmed = line.trim();
-        if let Some(path) = get_path(trimmed) {
-            paths.push(path);
-        } else {
-            // Not a path line - seek back so the caller can re-read this line
-            reader.seek(SeekFrom::Start(pos_before))?;
-            return Ok(None);
-        }
     }
 }
 
@@ -179,87 +153,89 @@ pub fn load_test(filename: &str) -> Option<ClipTestData> {
     load_test_num(filename, 1)
 }
 
-/// Internal: Load a test from an already-opened reader.
+/// Whether `line` contains the keyword `word`
+/// No C++ counterpart: C++ uses `std::string::find`
+fn contains(line: &[u8], word: &str) -> bool {
+    line.windows(word.len()).any(|w| w == word.as_bytes())
+}
+
+/// The number starting at byte `offset` of a SOL_AREA / SOL_COUNT line, or 0
+/// Port from ClipFileLoad.cpp LoadTestNum; unlike C++, a line shorter than
+/// `offset` also gives 0 instead of reading past its end
+fn solution_value(line: &[u8], offset: usize) -> i64 {
+    line.get(offset..)
+        .and_then(|tail| get_int(tail, &mut 0))
+        .unwrap_or(0)
+}
+
+/// Internal: Load a test from an already-opened reader. Only ever seeks to
+/// the start, and reads the lines of a path section until one isn't a path.
+/// A trailing '\r' is dropped, so CRLF files load like LF ones.
 /// Direct port from C++ `LoadTestNum()`.
-///
-/// The C++ logic:
-///   while (getline(source, line)) {
-///     if (test_num) {          // still searching for the right CAPTION
-///       if (line.find("CAPTION:") != npos) --test_num;
-///       continue;              // skip everything until test_num == 0
-///     }
-///     if (line.find("CAPTION:") != npos) break;  // next test, stop
-///     // ... parse data lines ...
-///   }
-///   return !test_num;          // true if we found the right CAPTION
 fn load_test_num_from_reader(
     reader: &mut BufReader<fs::File>,
     test_num: usize,
 ) -> Option<ClipTestData> {
-    let mut test_num = test_num.max(1) as i64;
+    let mut test_num = test_num.max(1);
     reader.seek(SeekFrom::Start(0)).ok()?;
 
     let mut data = ClipTestData::default();
-    let mut line = String::new();
+    let mut paths: Option<&mut Paths64> = None;
+    // lines are bytes, as in C++: a comment need not be UTF-8
+    let mut buffer = Vec::new();
 
     loop {
-        line.clear();
-        let bytes = reader.read_line(&mut line).ok()?;
-        if bytes == 0 {
+        buffer.clear();
+        if reader.read_until(b'\n', &mut buffer).ok()? == 0 {
             break; // EOF
         }
+        // getline drops the '\n', then C++ pops one trailing '\r'
+        let line = buffer.strip_suffix(b"\n").unwrap_or(&buffer);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
 
-        // Phase 1: Skip to the correct CAPTION (matching C++ `if (test_num)` block)
         if test_num > 0 {
-            if line.contains("CAPTION:") {
+            if contains(line, "CAPTION:") {
                 test_num -= 1;
             }
             continue;
         }
 
-        // Phase 2: Parse test data
-        let trimmed = line.trim();
+        if let Some(target) = paths.as_deref_mut() {
+            if let Some(path) = get_path(line) {
+                target.push(path);
+                continue;
+            }
+        }
+        paths = None;
 
-        if trimmed.contains("CAPTION:") {
-            break; // next test - stop
-        } else if trimmed.contains("INTERSECTION") {
+        if contains(line, "CAPTION:") {
+            break; // ie don't go beyond current test
+        } else if contains(line, "INTERSECTION") {
             data.clip_type = ClipType::Intersection;
-        } else if trimmed.contains("UNION") {
+        } else if contains(line, "UNION") {
             data.clip_type = ClipType::Union;
-        } else if trimmed.contains("DIFFERENCE") {
+        } else if contains(line, "DIFFERENCE") {
             data.clip_type = ClipType::Difference;
-        } else if trimmed.contains("XOR") {
+        } else if contains(line, "XOR") {
             data.clip_type = ClipType::Xor;
-        } else if trimmed.contains("EVENODD") {
+        } else if contains(line, "EVENODD") {
             data.fill_rule = FillRule::EvenOdd;
-        } else if trimmed.contains("NONZERO") {
+        } else if contains(line, "NONZERO") {
             data.fill_rule = FillRule::NonZero;
-        } else if trimmed.contains("POSITIVE") {
+        } else if contains(line, "POSITIVE") {
             data.fill_rule = FillRule::Positive;
-        } else if trimmed.contains("NEGATIVE") {
+        } else if contains(line, "NEGATIVE") {
             data.fill_rule = FillRule::Negative;
-        } else if trimmed.contains("SOL_AREA") {
-            if let Some(colon_pos) = trimmed.find(':') {
-                let val_str = trimmed[colon_pos + 1..].trim();
-                let mut pos = 0;
-                if let Some(val) = get_int(val_str, &mut pos) {
-                    data.area = val;
-                }
-            }
-        } else if trimmed.contains("SOL_COUNT") {
-            if let Some(colon_pos) = trimmed.find(':') {
-                let val_str = trimmed[colon_pos + 1..].trim();
-                let mut pos = 0;
-                if let Some(val) = get_int(val_str, &mut pos) {
-                    data.count = val;
-                }
-            }
-        } else if trimmed.contains("SUBJECTS_OPEN") {
-            let _ = get_paths(reader, &mut data.subj_open);
-        } else if trimmed.contains("SUBJECTS") {
-            let _ = get_paths(reader, &mut data.subj);
-        } else if trimmed.contains("CLIPS") {
-            let _ = get_paths(reader, &mut data.clip);
+        } else if contains(line, "SOL_AREA") {
+            data.area = solution_value(line, 10);
+        } else if contains(line, "SOL_COUNT") {
+            data.count = solution_value(line, 11);
+        } else if contains(line, "SUBJECTS_OPEN") {
+            paths = Some(&mut data.subj_open);
+        } else if contains(line, "SUBJECTS") {
+            paths = Some(&mut data.subj);
+        } else if contains(line, "CLIPS") {
+            paths = Some(&mut data.clip);
         }
     }
 
@@ -424,7 +400,7 @@ mod tests {
 
     #[test]
     fn test_get_int_basic() {
-        let s = "123, -456, 789";
+        let s = b"123, -456, 789";
         let mut pos = 0;
         assert_eq!(get_int(s, &mut pos), Some(123));
         assert_eq!(get_int(s, &mut pos), Some(-456));
@@ -434,21 +410,21 @@ mod tests {
 
     #[test]
     fn test_get_int_with_whitespace() {
-        let s = "  42  ";
+        let s = b"  42  ";
         let mut pos = 0;
         assert_eq!(get_int(s, &mut pos), Some(42));
     }
 
     #[test]
     fn test_get_int_empty() {
-        let s = "   ";
+        let s = b"   ";
         let mut pos = 0;
         assert_eq!(get_int(s, &mut pos), None);
     }
 
     #[test]
     fn test_get_path_basic() {
-        let line = "10,20, 30,40, 50,60";
+        let line = b"10,20, 30,40, 50,60";
         let path = get_path(line).unwrap();
         assert_eq!(path.len(), 3);
         assert_eq!(path[0], Point64::new(10, 20));
@@ -458,7 +434,7 @@ mod tests {
 
     #[test]
     fn test_get_path_negative() {
-        let line = "-10,-20, 30,-40";
+        let line = b"-10,-20, 30,-40";
         let path = get_path(line).unwrap();
         assert_eq!(path.len(), 2);
         assert_eq!(path[0], Point64::new(-10, -20));
@@ -467,7 +443,7 @@ mod tests {
 
     #[test]
     fn test_get_path_empty() {
-        let line = "SUBJECTS";
+        let line = b"SUBJECTS";
         assert!(get_path(line).is_none());
     }
 
@@ -655,6 +631,150 @@ mod tests {
         assert!(content.contains("100,100"));
 
         let _ = fs::remove_file(&tmp_file);
+    }
+
+    #[test]
+    fn test_load_crlf_file() {
+        // C++ 184071c: a CRLF file loads like an LF one, path sections included
+        let tmp_file =
+            std::env::temp_dir().join(format!("clipper2_test_crlf_{}.txt", std::process::id()));
+        let filename = tmp_file.to_str().unwrap();
+        let lines = [
+            "CAPTION: 1.",
+            "CLIPTYPE: DIFFERENCE",
+            "FILLRULE: NONZERO",
+            "SOL_AREA: 2500",
+            "SOL_COUNT: 2",
+            "SUBJECTS",
+            "0,0, 100,0, 100,100",
+            "-5,-5, 5,-5, 5,5",
+            "SUBJECTS_OPEN",
+            "1,2, 3,4",
+            "CLIPS",
+            "50,50, 150,50, 150,150",
+            "",
+            "CAPTION: 2.",
+            "CLIPTYPE: XOR",
+            "FILLRULE: NEGATIVE",
+            "SOL_AREA: 7",
+            "SOL_COUNT: 1",
+            "SUBJECTS",
+            "7,7, 8,8, 9,7",
+            "",
+        ];
+        fs::write(&tmp_file, lines.join("\r\n")).unwrap();
+
+        let first = load_test_num(filename, 1).unwrap();
+        assert_eq!(first.clip_type, ClipType::Difference);
+        assert_eq!(first.fill_rule, FillRule::NonZero);
+        assert_eq!((first.area, first.count), (2500, 2));
+        assert_eq!(
+            first.subj,
+            vec![
+                vec![
+                    Point64::new(0, 0),
+                    Point64::new(100, 0),
+                    Point64::new(100, 100)
+                ],
+                vec![
+                    Point64::new(-5, -5),
+                    Point64::new(5, -5),
+                    Point64::new(5, 5)
+                ],
+            ]
+        );
+        assert_eq!(
+            first.subj_open,
+            vec![vec![Point64::new(1, 2), Point64::new(3, 4)]]
+        );
+        assert_eq!(
+            first.clip,
+            vec![vec![
+                Point64::new(50, 50),
+                Point64::new(150, 50),
+                Point64::new(150, 150)
+            ]]
+        );
+
+        let second = load_test_num(filename, 2).unwrap();
+        assert_eq!(second.clip_type, ClipType::Xor);
+        assert_eq!(second.fill_rule, FillRule::Negative);
+        assert_eq!((second.area, second.count), (7, 1));
+        assert_eq!(
+            second.subj,
+            vec![vec![
+                Point64::new(7, 7),
+                Point64::new(8, 8),
+                Point64::new(9, 7)
+            ]]
+        );
+        assert!(second.subj_open.is_empty() && second.clip.is_empty());
+        assert!(load_test_num(filename, 3).is_none());
+
+        let _ = fs::remove_file(&tmp_file);
+    }
+
+    #[test]
+    fn test_load_skips_a_non_utf8_line() {
+        // C++ reads bytes; the comment is Latin-1 and the last line unterminated
+        let tmp_file =
+            std::env::temp_dir().join(format!("clipper2_test_latin1_{}.txt", std::process::id()));
+        fs::write(
+            &tmp_file,
+            b"CAPTION: 1\nSUBJECTS\n0,0 10,0 0,10\ncomment caf\xE9\nCLIPS\n10,10 20,10 20,20",
+        )
+        .unwrap();
+        let data = load_test_num(tmp_file.to_str().unwrap(), 1);
+        fs::remove_file(&tmp_file).unwrap();
+        let data = data.expect("test 1");
+        assert_eq!(data.subj.len(), 1);
+        assert_eq!(data.clip.len(), 1);
+    }
+
+    #[test]
+    fn test_load_solution_values_at_fixed_offsets() {
+        // C++ parses from byte 10 (SOL_AREA) and 11 (SOL_COUNT), and a failed
+        // parse leaves 0
+        let tmp_file =
+            std::env::temp_dir().join(format!("clipper2_test_sol_{}.txt", std::process::id()));
+        let load = |text: &str| {
+            fs::write(&tmp_file, text).unwrap();
+            let data = load_test_num(tmp_file.to_str().unwrap(), 1).expect("test 1");
+            (data.area, data.count)
+        };
+        let results = [
+            load("CAPTION: 1\nSOL_AREA:12\nSOL_COUNT: 20\nSOL_COUNT: invalid\n"),
+            load("CAPTION: 1\nSOL_AREA: 7\nSOL_COUNT: 3\nSOL_AREA\nSOL_COUNT"),
+        ];
+        fs::remove_file(&tmp_file).unwrap();
+        assert_eq!(results, [(2, 0), (0, 0)]);
+    }
+
+    #[test]
+    fn test_load_integers_at_the_i64_boundaries() {
+        // both limits load; a value beyond them fails to parse (metadata is
+        // then 0, and a path ends before it)
+        let tmp_file =
+            std::env::temp_dir().join(format!("clipper2_test_limits_{}.txt", std::process::id()));
+        let load = |text: &str| {
+            fs::write(&tmp_file, text).unwrap();
+            load_test_num(tmp_file.to_str().unwrap(), 1).expect("test 1")
+        };
+        let lowest =
+            load("CAPTION: 1\nSOL_AREA: -9223372036854775808\nSOL_COUNT: -9223372036854775808\n");
+        let highest =
+            load("CAPTION: 1\nSOL_AREA: 9223372036854775807\nSOL_COUNT: 9223372036854775807\n");
+        let above =
+            load("CAPTION: 1\nSOL_AREA: 9223372036854775808\nSOL_COUNT: 9223372036854775808\n");
+        let below =
+            load("CAPTION: 1\nSOL_AREA: -9223372036854775809\nSOL_COUNT: -9223372036854775809\n");
+        let path = load("CAPTION: 1\nSUBJECTS\n-9223372036854775808,9223372036854775807, 9223372036854775808,0, 1,1\n");
+        fs::remove_file(&tmp_file).unwrap();
+        assert_eq!((lowest.area, lowest.count), (i64::MIN, i64::MIN));
+        assert_eq!((highest.area, highest.count), (i64::MAX, i64::MAX));
+        assert_eq!((above.area, above.count), (0, 0));
+        assert_eq!((below.area, below.count), (0, 0));
+        assert_eq!(path.subj, vec![vec![Point64::new(i64::MIN, i64::MAX)]]);
     }
 
     #[test]

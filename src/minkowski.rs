@@ -112,6 +112,10 @@ fn union_paths(subjects: &Paths64, fill_rule: FillRule) -> Paths64 {
 ///
 /// # Returns
 /// The Minkowski sum as a set of paths (unioned into a clean result)
+///
+/// # Panics
+/// If one execution outgrows the [arena limit](crate#arena-limit) of
+/// 4,294,967,295 slots per arena
 pub fn minkowski_sum(pattern: &Path64, path: &Path64, is_closed: bool) -> Paths64 {
     union_paths(
         &minkowski_internal(pattern, path, true, is_closed),
@@ -133,6 +137,10 @@ pub fn minkowski_sum(pattern: &Path64, path: &Path64, is_closed: bool) -> Paths6
 ///
 /// # Returns
 /// The Minkowski sum as a set of paths in floating-point coordinates
+///
+/// # Panics
+/// If one execution outgrows the [arena limit](crate#arena-limit) of
+/// 4,294,967,295 slots per arena
 pub fn minkowski_sum_d(
     pattern: &PathD,
     path: &PathD,
@@ -140,7 +148,7 @@ pub fn minkowski_sum_d(
     decimal_places: i32,
 ) -> PathsD {
     let mut error_code: i32 = 0;
-    let scale = 10f64.powi(decimal_places);
+    let scale = 10f64.powf(f64::from(decimal_places));
 
     let pat64: Path64 = scale_path(pattern, scale, scale, &mut error_code);
     let path64: Path64 = scale_path(path, scale, scale, &mut error_code);
@@ -168,6 +176,10 @@ pub fn minkowski_sum_d(
 ///
 /// # Returns
 /// The Minkowski difference as a set of paths (unioned into a clean result)
+///
+/// # Panics
+/// If one execution outgrows the [arena limit](crate#arena-limit) of
+/// 4,294,967,295 slots per arena
 pub fn minkowski_diff(pattern: &Path64, path: &Path64, is_closed: bool) -> Paths64 {
     union_paths(
         &minkowski_internal(pattern, path, false, is_closed),
@@ -189,6 +201,10 @@ pub fn minkowski_diff(pattern: &Path64, path: &Path64, is_closed: bool) -> Paths
 ///
 /// # Returns
 /// The Minkowski difference as a set of paths in floating-point coordinates
+///
+/// # Panics
+/// If one execution outgrows the [arena limit](crate#arena-limit) of
+/// 4,294,967,295 slots per arena
 pub fn minkowski_diff_d(
     pattern: &PathD,
     path: &PathD,
@@ -196,7 +212,7 @@ pub fn minkowski_diff_d(
     decimal_places: i32,
 ) -> PathsD {
     let mut error_code: i32 = 0;
-    let scale = 10f64.powi(decimal_places);
+    let scale = 10f64.powf(f64::from(decimal_places));
 
     let pat64: Path64 = scale_path(pattern, scale, scale, &mut error_code);
     let path64: Path64 = scale_path(path, scale, scale, &mut error_code);
