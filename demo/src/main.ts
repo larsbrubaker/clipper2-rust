@@ -139,7 +139,7 @@ function renderHome(container: HTMLElement) {
         <h2>About This Project</h2>
         <p>
           This is a complete Rust port of Angus Johnson's
-          <a href="https://github.com/AngusJohnson/Clipper2" target="_blank">Clipper2</a> C++ library,
+          <a href="https://github.com/PolyClipping/Clipper2" target="_blank">Clipper2</a> C++ library,
           implementing all 857 items (790 functions, 56 classes, 11 enums) with exact behavioral matching.
           The demos above run entirely in your browser via WebAssembly compiled from the Rust source.
         </p>

@@ -2,7 +2,10 @@
 //!
 //! Direct port from clipper.version.h
 
-/// Clipper2 library version string
+/// The version of the upstream C++ Clipper2 library this crate ports.
+///
+/// This is not the crate version: crate versions follow semver for the Rust API
+/// (crate 2.0 ports C++ 3.0.0). Use `env!("CARGO_PKG_VERSION")` for the crate version.
 pub const CLIPPER2_VERSION: &str = "3.0.0";
 
 #[cfg(test)]

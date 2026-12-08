@@ -4,7 +4,7 @@
 
 ## Why
 
-[MatterHackers](https://www.matterhackers.com) uses Clipper2 extensively in production for 3D printing workflows — slicing, infill generation, support structures, and more. Angus Johnson's [Clipper2](https://github.com/AngusJohnson/Clipper2) is the gold standard for polygon clipping, but our Rust-based tools needed either FFI bindings (with all the pain that entails) or a native port.
+[MatterHackers](https://www.matterhackers.com) uses Clipper2 extensively in production for 3D printing workflows — slicing, infill generation, support structures, and more. Angus Johnson's [Clipper2](https://github.com/PolyClipping/Clipper2) is the gold standard for polygon clipping, but our Rust-based tools needed either FFI bindings (with all the pain that entails) or a native port.
 
 We chose to port. What follows is how that actually went.
 

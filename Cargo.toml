@@ -3,7 +3,7 @@ members = [".", "demo/wasm"]
 
 [package]
 name = "clipper2-rust"
-version = "3.0.0"
+version = "2.0.0"
 edition = "2021"
 rust-version = "1.77"
 authors = ["Lars Brubaker <larsbrubaker@matterhackers.com>"]

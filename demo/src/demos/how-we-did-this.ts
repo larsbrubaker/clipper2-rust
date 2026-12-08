@@ -15,7 +15,7 @@ export function init(container: HTMLElement) {
           <a href="https://www.matterhackers.com" target="_blank">MatterHackers</a> uses Clipper2
           extensively in production for 3D printing workflows &mdash; slicing, infill generation, support
           structures, and more. Angus Johnson's
-          <a href="https://github.com/AngusJohnson/Clipper2" target="_blank">Clipper2</a> is the gold
+          <a href="https://github.com/PolyClipping/Clipper2" target="_blank">Clipper2</a> is the gold
           standard for polygon clipping, but our Rust-based tools needed either FFI bindings (with all
           the pain that entails) or a native port. We chose to port.
         </p>
