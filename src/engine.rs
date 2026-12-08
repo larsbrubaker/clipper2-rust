@@ -2322,11 +2322,9 @@ impl ClipperBase {
                     self.outrec_list[or].set_back_edge(None);
                 }
                 self.active_arena[edge_o].outrec = None;
-            } else if pt == self.active_arena[edge_o].bot
-                && pt
-                    == self.vertex_arena
-                        [self.minima_list[self.active_arena[edge_o].local_min].vertex]
-                        .pt
+            } else if pt
+                == self.vertex_arena[self.minima_list[self.active_arena[edge_o].local_min].vertex]
+                    .pt
                 && !is_open_end_vertex(
                     &self.vertex_arena
                         [self.minima_list[self.active_arena[edge_o].local_min].vertex],
