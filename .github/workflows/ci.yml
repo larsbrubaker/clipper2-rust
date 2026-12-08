@@ -43,3 +43,21 @@ jobs:
         run: cargo clippy --all-targets --features using_z -- -D warnings
       - name: Clippy (geo)
         run: cargo clippy --all-targets --features geo,using_z -- -D warnings
+
+  msrv:
+    # Cargo.toml promises rust-version 1.77: build the library with that compiler.
+    # The lockfile is version 4, which Cargo 1.77 cannot read, and a crate that depends
+    # on this one resolves its own versions anyway, so the check resolves afresh.
+    name: MSRV (Rust 1.77)
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.77
+      - name: Resolve dependencies as a dependent crate would
+        run: rm Cargo.lock
+      - name: Check the library (default features)
+        run: cargo check --lib
+      - name: Check the library (using_z)
+        run: cargo check --lib --features using_z
+      - name: Check the library (geo)
+        run: cargo check --lib --features geo
