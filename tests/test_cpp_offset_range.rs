@@ -145,10 +145,10 @@ fn test_ellipse_rect64_near_i64_limits() {
 }
 
 /// Review reproducer: do_horizontal extrapolates a nearly horizontal edge to an offset of
-/// 2^63, which RoundToInt64 converts per target, so the number of paths differs. The expected
-/// paths are from the C++ binary of each architecture.
+/// 2^63, which round_to_int64 saturates on every target. The expected paths are those of
+/// the arm64 C++ binary, which saturates too (the x86-64 C++ binary gives one path).
 #[test]
-fn test_offsets_union_extrapolation_per_target() {
+fn test_offsets_union_extrapolation_saturates() {
     let w = 1i64 << 40;
     // (height, ClampToRange, the bottom y the offset leaves)
     for (h, clamp, y) in [
@@ -165,22 +165,11 @@ fn test_offsets_union_extrapolation_per_target() {
         let mut solution = Paths64::new();
         co.execute(0.0, &mut solution);
         assert_eq!(co.error_code(), 0);
-        // one path where the C++ cast gives INT64_MIN, two where it saturates
-        let expected = if cfg!(any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            all(
-                target_arch = "wasm32",
-                not(target_feature = "nontrapping-fptoint")
-            )
-        )) {
-            vec![path(&[0, 0, w, -1, w, 4, 0, 0, -10, 0, -1, y, w, y])]
-        } else {
-            vec![
-                path(&[w, 4, 0, 0, w, -1]),
-                path(&[0, 0, -10, 0, -1, y, w, y]),
-            ]
-        };
+        // the extrapolated x saturates, on every target, and leaves two paths
+        let expected = vec![
+            path(&[w, 4, 0, 0, w, -1]),
+            path(&[0, 0, -10, 0, -1, y, w, y]),
+        ];
         assert_eq!(solution, expected, "{h}");
     }
 }

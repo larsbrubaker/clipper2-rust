@@ -1931,27 +1931,15 @@ pub fn nearbyint_f64(x: f64) -> f64 {
     x.round_ties_even()
 }
 
-/// Round to the nearest integer, ties to even. For NaN, and a value that rounds outside
-/// the i64 range, the result depends on the target:
-/// - `i64::MIN` on x86-64 (the "integer indefinite" value of CVTSD2SI), on 32-bit x86
-///   (the same value from x87 FISTP) and on wasm32 built without `nontrapping-fptoint`,
-///   as C++ binaries built with Clang for each of these give;
-/// - saturating, with NaN giving 0, on arm64 and on wasm32 with that feature, as Clang's
-///   binaries give; arm64ec and MSVC's arm64 path convert with the same arm64
-///   instructions (their binaries have not been run);
-/// - on every other target the C++ cast has no defined result, and Rust saturates by
-///   choice.
+/// Round to the nearest integer, ties to even. A value that rounds outside the i64
+/// range saturates to `i64::MIN` or `i64::MAX`, and NaN gives 0, on every target.
 ///
-/// MSVC's 32-bit x86 conversion helper has not been run either.
-///
-/// Rust 1.77 (the minimum supported) and 1.78 do not report `nontrapping-fptoint` to
-/// `cfg`, so a wasm32 build on them that enables the feature explicitly must also say so
-/// to `cfg`, or it gets the `i64::MIN` result:
-/// `RUSTFLAGS='-Ctarget-feature=+nontrapping-fptoint --cfg target_feature="nontrapping-fptoint"'`.
-/// Rust 1.79 and later need only the `-Ctarget-feature` flag.
-///
-/// Port from clipper.core.h RoundToInt64; unlike C++, which honours the current
-/// floating-point rounding mode, this requires the default floating-point
+/// Port from clipper.core.h RoundToInt64, with two differences. C++ casts the rounded
+/// double, which has no defined result for NaN and out-of-range values: Clang's binaries
+/// give `INT64_MIN` on x86-64, 32-bit x86 and wasm32 without `nontrapping-fptoint`, and
+/// saturate on arm64. This crate gives the same result on every target instead, so that
+/// two machines never disagree on the same input. And unlike C++, which honours the
+/// current floating-point rounding mode, this requires the default floating-point
 /// environment (round-to-nearest, ties-to-even; exceptions disabled) on every
 /// entry and re-entry into Rust code, including returns from native callbacks,
 /// on every target. On hard-float targets, calling into Rust with another mode
@@ -1962,22 +1950,8 @@ pub fn nearbyint_f64(x: f64) -> f64 {
 /// first, and one that enabled floating-point exceptions must disable them again.
 #[inline]
 pub fn round_to_int64(val: f64) -> i64 {
-    let rounded = val.round_ties_even();
-    let indefinite = cfg!(any(
-        target_arch = "x86_64",
-        target_arch = "x86",
-        all(
-            target_arch = "wasm32",
-            not(target_feature = "nontrapping-fptoint")
-        )
-    ));
-    // NaN fails the comparison, and -2^63 is i64::MIN anyway
-    if !indefinite || rounded.abs() < 9_223_372_036_854_775_808.0 {
-        // a float cast saturates and takes NaN to 0
-        rounded as i64
-    } else {
-        i64::MIN
-    }
+    // a float cast saturates and takes NaN to 0
+    val.round_ties_even() as i64
 }
 
 /// Get the sign of a value: -1, 0, or 1

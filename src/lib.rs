@@ -2,8 +2,9 @@
 
 //! # clipper2-rust
 //!
-//! A pure Rust port of the [Clipper2](https://github.com/AngusJohnson/Clipper2) polygon
-//! clipping and offsetting library by Angus Johnson.
+//! A pure Rust port of the [Clipper2](https://github.com/PolyClipping/Clipper2) polygon
+//! clipping and offsetting library, created by Angus Johnson and now maintained by
+//! Seth Hillbrand.
 //!
 //! It ports Clipper2 C++ 3.0.0 (upstream commit `733d8da`): on the 5,717 cases of the
 //! parity corpus (217 from the seven upstream fixture files, plus seeded random,
@@ -49,16 +50,9 @@
 //! again. This differs from C++ Clipper2, whose `RoundToInt64` honours the
 //! current mode.
 //!
-//! On the measured builds (x86-64, i686, arm64, and wasm32 with and without
-//! `nontrapping-fptoint`), [`core::round_to_int64`] converts NaN and out-of-range values
-//! as the Clang-built C++ binaries do. Its docs cover other targets, where the C++ result
-//! is undefined and Rust saturates by choice: on riscv64, for example, C++ returned
-//! `INT64_MAX` for NaN and Rust gives 0.
-//!
-//! On Rust 1.77 and 1.78, a wasm32 build that enables
-//! `nontrapping-fptoint` explicitly must also pass the matching `cfg`:
-//! `RUSTFLAGS='-Ctarget-feature=+nontrapping-fptoint --cfg target_feature="nontrapping-fptoint"'`.
-//! Rust 1.79 and later need only the `-Ctarget-feature` flag.
+//! [`core::round_to_int64`] saturates values outside the `i64` range and takes NaN to 0
+//! on every target. C++ Clipper2 has no defined result there (Clang's x86-64 binaries
+//! give `INT64_MIN`, its arm64 binaries saturate); this crate gives one answer everywhere.
 //!
 //! ## Arena limit
 //!

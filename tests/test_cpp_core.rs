@@ -327,33 +327,16 @@ fn test_round_to_int64() {
     }
 }
 
-// the targets whose C++ binary converts an out-of-range double to INT64_MIN
-const INDEFINITE_CAST: bool = cfg!(any(
-    target_arch = "x86_64",
-    target_arch = "x86",
-    all(
-        target_arch = "wasm32",
-        not(target_feature = "nontrapping-fptoint")
-    )
-));
-
-// Rust addition: outside i64, RoundToInt64 gives what the target's conversion instruction
-// does; the values are from the C++ binary of each architecture
+// Rust addition: outside i64, round_to_int64 saturates and NaN gives 0, on every target
+// (C++ is undefined there: Clang's x86-64 binary gives INT64_MIN, its arm64 binary saturates)
 #[test]
 fn test_round_to_int64_out_of_range() {
     let two_63 = 2f64.powi(63);
-    // x86-64, i686 and wasm32 without nontrapping-fptoint give INT64_MIN for all of them;
-    // arm64 and wasm32 with the feature saturate
-    let (nan, above) = if INDEFINITE_CAST {
-        (i64::MIN, i64::MIN)
-    } else {
-        (0, i64::MAX)
-    };
     for (value, expected) in [
-        (f64::NAN, nan),
-        (f64::INFINITY, above),
-        (two_63, above),
-        (1e19, above),
+        (f64::NAN, 0),
+        (f64::INFINITY, i64::MAX),
+        (two_63, i64::MAX),
+        (1e19, i64::MAX),
         (two_63 - 1024.0, i64::MAX - 1023),
         (-two_63, i64::MIN),
         (-two_63 - 2048.0, i64::MIN),
@@ -365,14 +348,13 @@ fn test_round_to_int64_out_of_range() {
 }
 
 // Rust addition: GetClosestPointOnSegment rounds its displacement with RoundToInt64; the
-// displacement here is 2^63, and the values are from the C++ binary of each architecture
+// displacement here is 2^63, which saturates on every target
 #[test]
 fn test_closest_point_on_segment_displacement_out_of_range() {
     let end = Point64::new(i64::MAX, 0);
-    let expected = if INDEFINITE_CAST { i64::MIN } else { i64::MAX };
     assert_eq!(
         get_closest_point_on_segment(end, Point64::new(0, 0), end),
-        Point64::new(expected, 0)
+        Point64::new(i64::MAX, 0)
     );
 }
 

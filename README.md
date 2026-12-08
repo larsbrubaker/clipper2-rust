@@ -1,6 +1,6 @@
 # Clipper2 Rust
 
-A Polygon <a href="https://en.wikipedia.org/wiki/Clipping_(computer_graphics)">Clipping</a> and <a href="https://en.wikipedia.org/wiki/Parallel_curve">Offsetting</a> library — a complete, pure Rust port of the [Clipper2 C++ library](https://github.com/AngusJohnson/Clipper2) by [Angus Johnson](https://www.angusj.com), version 3.0.0 (upstream commit [`733d8da`](https://github.com/PolyClipping/Clipper2/commit/733d8da)).
+A Polygon <a href="https://en.wikipedia.org/wiki/Clipping_(computer_graphics)">Clipping</a> and <a href="https://en.wikipedia.org/wiki/Parallel_curve">Offsetting</a> library — a complete, pure Rust port of the [Clipper2 C++ library](https://github.com/PolyClipping/Clipper2), created by [Angus Johnson](https://www.angusj.com) and now maintained by Seth Hillbrand. Crate 2.0 ports Clipper2 C++ 3.0.0 (upstream commit [`733d8da`](https://github.com/PolyClipping/Clipper2/commit/733d8da)).
 
 [![crates.io](https://img.shields.io/crates/v/clipper2-rust.svg)](https://crates.io/crates/clipper2-rust)
 [![docs.rs](https://docs.rs/clipper2-rust/badge.svg)](https://docs.rs/clipper2-rust)
@@ -47,7 +47,7 @@ On 16 workloads timed in both languages (an Apple M4 Max, release builds of the 
 
 The **Clipper2** library performs **intersection**, **union**, **difference** and **XOR** boolean operations on both simple and complex polygons. It also performs polygon **offsetting/inflating**.
 
-This is a pure Rust port of the original [Clipper2 C++ library](https://github.com/AngusJohnson/Clipper2), with the same geometric output where verified (see Status; given the default floating-point environment below), while leveraging Rust's memory safety guarantees. It also keeps triangulation, which C++ 3.0.0 removed, and has no high-precision build. Errors are reported differently: where C++ (built with exceptions, the default) throws `Clipper2Exception`, Rust returns without unwinding; what it returns, and whether it sets an error code, depends on the function. For example, `scale_path` of `[(1,2)]` with `scale_x = 0` sets error code 2 and returns `[(1,2)]`, where C++ sets 2 and throws.
+This is a pure Rust port of the original [Clipper2 C++ library](https://github.com/PolyClipping/Clipper2), with the same geometric output where verified (see Status; given the default floating-point environment below), while leveraging Rust's memory safety guarantees. It also keeps triangulation, which C++ 3.0.0 removed, and has no high-precision build. Errors are reported differently: where C++ (built with exceptions, the default) throws `Clipper2Exception`, Rust returns without unwinding; what it returns, and whether it sets an error code, depends on the function. For example, `scale_path` of `[(1,2)]` with `scale_x = 0` sets error code 2 and returns `[(1,2)]`, where C++ sets 2 and throws.
 
 This port was created by [MatterHackers](https://www.matterhackers.com) using [Claude](https://www.anthropic.com/claude) by Anthropic.
 
@@ -69,7 +69,7 @@ This port was created by [MatterHackers](https://www.matterhackers.com) using [C
 
 ### Floating-point environment
 
-The crate requires the default floating-point environment (round-to-nearest, ties-to-even; exceptions disabled) whenever Rust code runs, including on return from native callbacks. Unlike C++ Clipper2, whose rounding honours the current rounding mode, Rust assumes this environment, and running it in another mode is undefined behaviour on hard-float targets. `round_to_int64` (which `get_line_intersect_pt` and integral `get_closest_point_on_segment` also use) converts NaN and out-of-range values as the Clang-built C++ binaries do on x86-64, i686, arm64 and wasm32; on other targets, where C++ is undefined, it saturates. `FromF64::from_f64` for `i64` (used by `scale_path`, `scale_rect`, `transform_path`, `translate_point` and `Point * f64`) saturates on every target (NaN gives 0). On Rust 1.77 and 1.78, a wasm32 build that enables `nontrapping-fptoint` explicitly must also pass `--cfg target_feature="nontrapping-fptoint"`. See the crate documentation for details.
+The crate requires the default floating-point environment (round-to-nearest, ties-to-even; exceptions disabled) whenever Rust code runs, including on return from native callbacks. Unlike C++ Clipper2, whose rounding honours the current rounding mode, Rust assumes this environment, and running it in another mode is undefined behaviour on hard-float targets. `round_to_int64` (which `get_line_intersect_pt` and integral `get_closest_point_on_segment` also use) saturates values outside the `i64` range and takes NaN to 0 on every target; C++ has no defined result there, and its binaries differ by platform. `FromF64::from_f64` for `i64` (used by `scale_path`, `scale_rect`, `transform_path`, `translate_point` and `Point * f64`) saturates on every target (NaN gives 0).
 
 ## Visual Examples
 
@@ -259,6 +259,6 @@ One test file contains third-party code under its own license: `tests/test_cpp_r
 
 ## Acknowledgments
 
-- **[Angus Johnson](https://www.angusj.com)** — Author of the original [Clipper2](https://github.com/AngusJohnson/Clipper2) library
+- **[Angus Johnson](https://www.angusj.com)** — Author of the original [Clipper2](https://github.com/PolyClipping/Clipper2) library, which Seth Hillbrand now maintains
 - **[MatterHackers](https://www.matterhackers.com)** — Developed this Rust port
 - **[Claude](https://www.anthropic.com/claude) by Anthropic** — AI assistant used to perform the port

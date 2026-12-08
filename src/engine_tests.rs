@@ -1782,7 +1782,7 @@ fn out_rec_index_links_are_u32() {
 
 /// do_horizontal asks for top_x at the y of the vertex after a horizontal, which can lie far
 /// outside the edge's own y range. Near MAX_COORD the rounded offset and the sum leave i64;
-/// the offset converts as RoundToInt64 does on the target, C++ (undefined there) wraps the
+/// the offset saturates as round_to_int64 does, C++ (undefined there) wraps the
 /// sum, and so must a debug build rather than panic. Found by clamped offsets; values from
 /// such a union.
 #[test]
@@ -1793,19 +1793,8 @@ fn test_top_x_extrapolation_past_i64() {
     ae.top = Point64::new(max, max - 12);
     ae.dx = crate::engine_fns::get_dx(ae.bot, ae.top);
     let far_y = 2305841909702066176;
-    // C++ gives INT64_MIN on these targets and saturates on arm64 and saturating wasm32
-    let offset = if cfg!(any(
-        target_arch = "x86_64",
-        target_arch = "x86",
-        all(
-            target_arch = "wasm32",
-            not(target_feature = "nontrapping-fptoint")
-        )
-    )) {
-        i64::MIN
-    } else {
-        i64::MAX
-    };
+    // the offset is past i64 and saturates, on every target
+    let offset = i64::MAX;
     assert_eq!(
         crate::engine_fns::top_x(&ae, far_y),
         ae.bot.x.wrapping_add(offset)
