@@ -6,10 +6,10 @@
 //! clipping and offsetting library, created by Angus Johnson and now maintained by
 //! Seth Hillbrand.
 //!
-//! It ports Clipper2 C++ 3.0.0 (upstream commit `733d8da`): on the 5,717 cases of the
-//! parity corpus (217 from the seven upstream fixture files, plus seeded random,
-//! large-coordinate and `ClipperD` cases of clipping, PolyTree and offsetting) its output
-//! equals that version's exactly, with and without `using_z`, on arm64 and x86-64.
+//! It ports Clipper2 C++ 3.0.0 (upstream commit `733d8da`). `tests/test_cpp_parity.rs`
+//! compares its output with that version's, path for path, on 14,404 seeded cases of
+//! clipping, PolyTree building, offsetting, rectangle clipping, simplification and
+//! Minkowski sums. Coming from crate 1.3? See [`migration`].
 //! Triangulation is a Rust extension: C++ 3.0.0 removed it.
 //!
 //! ## Features
@@ -84,6 +84,7 @@ pub mod version;
 pub mod geo;
 
 pub mod clipper;
+pub mod migration;
 pub mod minkowski;
 pub mod offset;
 mod offset_orientation;

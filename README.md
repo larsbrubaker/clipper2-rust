@@ -31,17 +31,17 @@ If you find it useful, here are a few ways to help keep development going:
 
 This port is **feature-complete** — it ports Clipper2 C++ 3.0.0, and its clipping, PolyTree and offsetting output has been verified against that C++ implementation (in the default floating-point environment described below). It keeps triangulation, which C++ 3.0.0 removed, and has no counterpart of the C++ `CLIPPER2_HI_PRECISION` build or C export header.
 
-- **692 tests** (481 unit + 205 integration + 6 doc tests), all passing, 0 ignored; 724 with the `using_z` feature, 699 with the `geo` feature
+- **700 tests** (492 unit + 202 integration + 6 doc tests), all passing, 0 ignored; 732 with the `using_z` feature, 707 with the `geo` feature
 - **Every C++ 3.0.0 test ported** with the C++ expected values and tolerances, except what tests things the crate does not have: the C export header, the `CLIPPER2_HI_PRECISION` build, and the parts of three tests that need other floating-point rounding modes, floating-point exception flags or `int32` coordinates (the random-paths test replays the C++ test binary's random inputs, with libc++'s generator ported into the test)
-- **Identical output**: on the 5,717 cases of a parity corpus (217 from the seven upstream fixture files, plus seeded random, large-coordinate and `ClipperD` cases of clipping, PolyTree and offsetting), every output path equals the C++ 3.0.0 output exactly, with and without `using_z`, on arm64 and x86-64
+- **Identical output, checked by `cargo test`**: `tests/test_cpp_parity.rs` runs 14,404 seeded cases (boolean operations with every clip type and fill rule, open paths, PolyTrees, `ClipperD`, offsetting with every join and end type, rectangle clipping, simplification and Minkowski sums) and compares every output path with what the C++ library returned, including the order of paths, their start points and their orientation. `tests/cpp_parity/regenerate.sh` rebuilds the C++ results from upstream
 - **5 examples** demonstrating clipping, offsetting, rectangle clipping, z-callbacks, and benchmarking
 - **7 Criterion benchmarks** covering boolean ops, offsetting, rect clipping, and simplification
 
-Version 3.0.0 changes output relative to 1.3 (for example, offset outer paths are now wound positively unless `reverse_solution` is set, and intersection points are rounded rather than truncated), and it changes public items, most of them low-level engine internals (`Active`, `OutPt`, `OutRec`, the `ClipperBase` arenas); see [MIGRATION_NOTES.md](MIGRATION_NOTES.md) for these changes and how to migrate.
+Crate 2.0 changes output relative to 1.3: for example, offset outer paths are now wound positively unless `reverse_solution` is set, intersection points are rounded rather than truncated, and rectangle clipping can return a polygon of a single point. The engine's working types (`Active`, `OutPt`, `OutRec`, `ClipperBase`) are no longer public. The [`migration`](https://docs.rs/clipper2-rust/latest/clipper2_rust/migration/index.html) module of the documentation lists every change and how to adapt.
 
 ### Performance
 
-On 16 workloads timed in both languages (an Apple M4 Max, release builds of the Rust crate and of C++ 3.0.0 with Clang; medians of 7 rounds, each the best of 3 runs; identical output checksums), the Rust/C++ time ratio had a median of 1.00 and ranged from 0.41 (offsetting many open lines) to 1.12 (all of Polygons.txt, 20 times); with `using_z` the median was 1.04. A separate run of the same code (each the best of 5 runs) gave medians of 1.04 and 1.05. Both runs predate the last correctness fixes; a plain run of the final code (best of 5) gave a median of 1.04, with no workload more than 0.7% slower than before.
+On 16 workloads timed in both languages (an Apple M4 Max, release builds of the Rust crate and of C++ 3.0.0 with Clang; medians of 7 rounds, each the best of 3 runs; identical output checksums), the Rust/C++ time ratio had a median of 1.00 and ranged from 0.41 (offsetting many open lines) to 1.12 (all of Polygons.txt, 20 times); with `using_z` the median was 1.04.
 
 ## Overview
 
@@ -100,7 +100,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-clipper2-rust = "3.0"
+clipper2-rust = "2.0"
 ```
 
 ### Boolean Operations
