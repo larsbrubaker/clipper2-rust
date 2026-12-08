@@ -325,10 +325,22 @@ impl<C: OwnsClipperBase> Drop for CleanUpOnExit<'_, C> {
 /// Main integer-coordinate polygon clipper
 /// Direct port from clipper.engine.h line 459
 pub struct Clipper64 {
-    pub base: ClipperBase,
+    pub(crate) base: ClipperBase,
 }
 
 impl Clipper64 {
+    /// The size of one slot of the vertex arena. Not part of the API: the allocation
+    /// tests under `tests/` read it, and it may change or go in any release.
+    #[doc(hidden)]
+    pub const VERTEX_SIZE: usize = std::mem::size_of::<crate::engine::Vertex>();
+
+    /// The number of slots the vertex arena has reserved. Not part of the API: the
+    /// allocation tests under `tests/` read it, and it may change or go in any release.
+    #[doc(hidden)]
+    pub fn vertex_arena_capacity(&self) -> usize {
+        self.base.vertex_arena.capacity()
+    }
+
     pub fn new() -> Self {
         Self {
             base: ClipperBase::new(),
@@ -366,7 +378,8 @@ impl Clipper64 {
     }
 
     /// Add the paths prepared in `data`
-    /// Copies the vertices, O(vertices): see [`ClipperBase::add_reuseable_data`]
+    /// Copies the vertices, O(vertices), where C++ is O(minima): see
+    /// [`ReuseableDataContainer64`]
     /// Port from clipper.engine.h ClipperBase::AddReuseableData
     pub fn add_reuseable_data(&mut self, data: &ReuseableDataContainer64) {
         self.base.add_reuseable_data(data);
@@ -564,7 +577,7 @@ impl Default for Clipper64 {
 /// must be finite (see `scale_paths`)
 /// Direct port from clipper.engine.h line 520
 pub struct ClipperD {
-    pub base: ClipperBase,
+    pub(crate) base: ClipperBase,
     scale: f64,
     inv_scale: f64,
 }
@@ -662,7 +675,8 @@ impl ClipperD {
 
     /// Add the paths prepared in `data`, whose integer coordinates
     /// are taken as already scaled
-    /// Copies the vertices, O(vertices): see [`ClipperBase::add_reuseable_data`]
+    /// Copies the vertices, O(vertices), where C++ is O(minima): see
+    /// [`ReuseableDataContainer64`]
     /// Port from clipper.engine.h ClipperBase::AddReuseableData
     pub fn add_reuseable_data(&mut self, data: &ReuseableDataContainer64) {
         self.base.add_reuseable_data(data);
@@ -848,3 +862,7 @@ impl ClipperD {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "engine_public_tests.rs"]
+mod tests;

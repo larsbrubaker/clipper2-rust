@@ -186,8 +186,9 @@ pub(super) fn add_paths_(
 }
 
 /// Paths prepared once and attached to any number of clippers with
-/// [`ClipperBase::add_reuseable_data`]. Attaching gives the same results as
-/// adding the paths.
+/// [`Clipper64::add_reuseable_data`](crate::Clipper64::add_reuseable_data) or
+/// [`ClipperD::add_reuseable_data`](crate::ClipperD::add_reuseable_data). Attaching
+/// gives the same results as adding the paths.
 /// Port from clipper.engine.h ReuseableDataContainer64. As in C++, paths may be
 /// added after a clipper has attached the container, which keeps the minima it
 /// attached. Unlike C++, a clipper copies what it attaches, so the container may

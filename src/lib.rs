@@ -63,12 +63,9 @@
 //! at one scanline. Asking for one more panics with `Clipper arena full`, in every
 //! build. `Clipper64`, `ClipperD`, `ClipperOffset` and the free functions that use
 //! them execute under a guard that cleans up while unwinding, so a clipper keeps
-//! its paths and stays usable; with `panic = "abort"` the process ends. The raw
-//! [`engine::ClipperBase::execute_internal`] has no such guard: its caller cleans
-//! up before any further execution, and the output points and records of raw
-//! executions count together until then. C++ Clipper2 links by pointer and
-//! has no such limit on 64-bit targets. Reaching it takes over 100 GiB for output
-//! points alone, so 32-bit targets run out of memory first.
+//! its paths and stays usable; with `panic = "abort"` the process ends. C++ Clipper2
+//! links by pointer and has no such limit on 64-bit targets. Reaching it takes over
+//! 100 GiB for output points alone, so 32-bit targets run out of memory first.
 //!
 //! ## Coordinate Systems
 //!
@@ -77,7 +74,7 @@
 
 pub mod core;
 pub mod engine;
-pub mod engine_fns;
+mod engine_fns;
 pub mod engine_public;
 pub mod rectclip;
 pub mod triangulation;
@@ -96,7 +93,7 @@ pub mod utils;
 pub use clipper::*;
 pub use core::*;
 pub use engine::*;
-pub use engine_fns::*;
+pub use engine_fns::path2_contains_path1;
 pub use engine_public::*;
 pub use minkowski::*;
 pub use offset::*;

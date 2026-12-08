@@ -38,13 +38,6 @@ pub fn is_open_end_vertex(v: &Vertex) -> bool {
     (v.flags & (VertexFlags::OPEN_START | VertexFlags::OPEN_END)) != VertexFlags::EMPTY
 }
 
-/// Check if an active edge's vertex_top is an open end
-/// Direct port from clipper.engine.cpp line 87
-#[inline]
-pub fn is_open_end_active(e: &Active, vertex_arena: &[Vertex]) -> bool {
-    is_open_end_vertex(&vertex_arena[e.vertex_top])
-}
-
 /// Calculate slope dx for an edge defined by two points
 /// Direct port from clipper.engine.cpp line 116
 #[inline]
@@ -78,6 +71,7 @@ pub fn top_x(ae: &Active, current_y: i64) -> i64 {
 /// Check if an active edge is horizontal
 /// Direct port from clipper.engine.cpp line 137
 #[inline]
+#[cfg(test)]
 pub fn is_horizontal_active(e: &Active) -> bool {
     e.top.y == e.bot.y
 }
@@ -94,20 +88,6 @@ pub fn is_heading_right_horz(e: &Active) -> bool {
 #[inline]
 pub fn is_heading_left_horz(e: &Active) -> bool {
     e.dx == f64::MAX
-}
-
-/// Get the polytype of an active edge
-/// Direct port from clipper.engine.cpp line 162
-#[inline]
-pub fn get_poly_type(e: &Active, minima_list: &[LocalMinima]) -> PathType {
-    minima_list[e.local_min].polytype
-}
-
-/// Check if two active edges are the same polytype
-/// Direct port from clipper.engine.cpp line 167
-#[inline]
-pub fn is_same_poly_type(e1: &Active, e2: &Active, minima_list: &[LocalMinima]) -> bool {
-    minima_list[e1.local_min].polytype == minima_list[e2.local_min].polytype
 }
 
 /// Set dx for an active edge from its bot/top points
@@ -170,16 +150,6 @@ pub fn point_count(op_start: usize, outpt_arena: &[OutPt]) -> usize {
     cnt
 }
 
-/// Check if an OutPt path is invalid (single point or None)
-/// Direct port from clipper.engine.cpp line 105
-#[inline]
-pub fn is_invalid_path(op: Option<usize>, outpt_arena: &[OutPt]) -> bool {
-    match op {
-        None => true,
-        Some(idx) => outpt_arena[idx].next_idx() == idx,
-    }
-}
-
 /// Calculate area of an OutPt circular list
 /// Direct port from clipper.engine.cpp line 366
 pub fn area_outpt(op_start: usize, outpt_arena: &[OutPt]) -> f64 {
@@ -208,6 +178,7 @@ pub fn area_triangle(pt1: Point64, pt2: Point64, pt3: Point64) -> f64 {
 
 /// Reverse the direction of an OutPt circular list
 /// Direct port from clipper.engine.cpp line 388
+#[cfg(test)]
 pub fn reverse_out_pts(op_start: usize, outpt_arena: &mut [OutPt]) {
     let mut op1 = op_start;
     loop {
@@ -874,12 +845,6 @@ pub fn fix_outrec_pts(outrec_idx: usize, outrec_list: &[OutRec], outpt_arena: &m
             }
         }
     }
-}
-
-/// Update all OutPt outrec references in an OutRec
-/// Direct port from clipper.engine.cpp UpdateOutrecOwner (line 1684)
-pub fn update_outrec_owner(outrec_idx: usize, outrec_list: &[OutRec], outpt_arena: &mut [OutPt]) {
-    fix_outrec_pts(outrec_idx, outrec_list, outpt_arena);
 }
 
 /// Move splits from one OutRec to another

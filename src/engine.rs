@@ -23,7 +23,7 @@ pub use reuse::ReuseableDataContainer64;
 // ============================================================================
 // Sentinel value for null indices in arena-based structures
 // ============================================================================
-pub const NONE: usize = usize::MAX;
+pub(crate) const NONE: usize = usize::MAX;
 
 // ============================================================================
 // Enums - Direct port from clipper.engine.h lines 29-36
@@ -55,7 +55,7 @@ pub enum PathType {
 /// Direct port from clipper.engine.h line 32
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(u8)]
-pub enum JoinWith {
+pub(crate) enum JoinWith {
     #[default]
     NoJoin,
     Left,
@@ -65,7 +65,7 @@ pub enum JoinWith {
 /// Vertex flags (bitflags)
 /// Direct port from clipper.engine.h line 34
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct VertexFlags(u32);
+pub(crate) struct VertexFlags(u32);
 
 impl VertexFlags {
     pub const EMPTY: VertexFlags = VertexFlags(0);
@@ -108,7 +108,7 @@ impl std::ops::BitOrAssign for VertexFlags {
 /// Input polygon vertex (circular doubly-linked list via arena indices)
 /// Direct port from clipper.engine.h line 48
 #[derive(Debug, Clone)]
-pub struct Vertex {
+pub(crate) struct Vertex {
     pub pt: Point64,
     pub next: usize, // index into vertex arena
     pub prev: usize, // index into vertex arena
@@ -135,7 +135,7 @@ impl Vertex {
 /// and give usize: an unlinked next or prev reads as [`NONE`], and the setters
 /// panic, in every build, on an index of u32::MAX or more, NONE included.
 #[derive(Debug, Clone)]
-pub struct OutPt {
+pub(crate) struct OutPt {
     pub pt: Point64,
     next: u32,   // index into outpt arena
     prev: u32,   // index into outpt arena
@@ -162,6 +162,7 @@ fn unstorable(i: usize) -> ! {
 }
 
 /// a stored link as usize, NO_INDEX widening to NONE
+#[cfg(test)]
 #[inline]
 fn widen(link: u32) -> usize {
     // branchless, for the ring walks: NO_INDEX wraps to 0 and then to usize::MAX
@@ -198,18 +199,21 @@ impl OutPt {
     }
 
     /// exchanges next and prev
+    #[cfg(test)]
     #[inline]
     pub fn swap_links(&mut self) {
         std::mem::swap(&mut self.next, &mut self.prev);
     }
 
     /// index into the outpt arena of the point after this one, or [`NONE`]
+    #[cfg(test)]
     #[inline]
     pub fn next(&self) -> usize {
         widen(self.next)
     }
 
     /// index into the outpt arena of the point before this one, or [`NONE`]
+    #[cfg(test)]
     #[inline]
     pub fn prev(&self) -> usize {
         widen(self.prev)
@@ -281,7 +285,7 @@ impl OutPt {
 /// Output polygon record
 /// Direct port from clipper.engine.h line 79
 #[derive(Debug, Clone)]
-pub struct OutRec {
+pub(crate) struct OutRec {
     pub idx: usize,
     /// index into outrec list or NO_INDEX; see owner()
     owner: u32,
@@ -436,7 +440,7 @@ impl OutRec {
 /// load does, where finding it inside an arena element first costs the address
 /// arithmetic for that element on every step.
 #[derive(Debug, Clone, Default)]
-pub struct AelNext(Vec<u32>);
+pub(crate) struct AelNext(Vec<u32>);
 
 impl AelNext {
     /// ends the list; never a slot, as push keeps the arena shorter
@@ -466,6 +470,7 @@ impl AelNext {
     ///
     /// # Panics
     /// If there are 4,294,967,295 (u32::MAX) slots already
+    #[cfg(test)]
     pub fn push(&mut self) {
         self.push_within(Self::END as usize);
     }
@@ -501,7 +506,7 @@ impl AelNext {
 /// AelNext, so an Active is 128 bytes in both builds.
 #[derive(Debug, Clone)]
 #[repr(C, align(64))]
-pub struct Active {
+pub(crate) struct Active {
     // AEL: active edge list; the forward links are ClipperBase::ael_next
     pub curr_x: i64,
     pub dx: f64,
@@ -583,7 +588,7 @@ impl Default for Active {
 /// Local minimum vertex where ascending and descending bounds meet
 /// Direct port from clipper.engine.h line 131
 #[derive(Debug, Clone)]
-pub struct LocalMinima {
+pub(crate) struct LocalMinima {
     pub vertex: usize, // index into vertex arena
     pub polytype: PathType,
     pub is_open: bool,
@@ -602,7 +607,7 @@ impl LocalMinima {
 /// Intersection between two active edges
 /// Direct port from clipper.engine.h line 139
 #[derive(Debug, Clone)]
-pub struct IntersectNode {
+pub(crate) struct IntersectNode {
     pub pt: Point64,
     pub edge1: usize, // index into active arena
     pub edge2: usize, // index into active arena
@@ -631,7 +636,7 @@ impl Default for IntersectNode {
 /// Horizontal segment for horizontal edge processing
 /// Direct port from clipper.engine.h line 148
 #[derive(Debug, Clone)]
-pub struct HorzSegment {
+pub(crate) struct HorzSegment {
     pub left_op: Option<usize>,  // index into outpt arena
     pub right_op: Option<usize>, // index into outpt arena
     pub left_to_right: bool,
@@ -664,7 +669,7 @@ impl Default for HorzSegment {
 /// Horizontal join between two output points
 /// Direct port from clipper.engine.h line 156
 #[derive(Debug, Clone)]
-pub struct HorzJoin {
+pub(crate) struct HorzJoin {
     pub op1: Option<usize>, // index into outpt arena
     pub op2: Option<usize>, // index into outpt arena
 }
@@ -723,7 +728,7 @@ struct SweepBand {
 
 /// Main clipping engine. Manages all arenas and the sweep-line algorithm state.
 /// Direct port from clipper.engine.h line 192
-pub struct ClipperBase {
+pub(crate) struct ClipperBase {
     // Configuration
     pub cliptype: ClipType,
     pub fillrule: FillRule,
@@ -979,20 +984,9 @@ impl ClipperBase {
         idx
     }
 
-    /// Add a local minimum, once per vertex
-    /// Direct port from clipper.engine.cpp AddLocMin
-    pub fn add_loc_min(&mut self, vert_idx: usize, polytype: PathType, is_open: bool) {
-        reuse::add_loc_min(
-            &mut self.vertex_arena,
-            &mut self.minima_list,
-            vert_idx,
-            polytype,
-            is_open,
-        );
-    }
-
     /// Add a path for clipping
     /// Direct port from clipper.engine.cpp ClipperBase::AddPath
+    #[cfg(test)]
     pub fn add_path(&mut self, path: &Path64, polytype: PathType, is_open: bool) {
         self.add_path_slice(std::slice::from_ref(path), polytype, is_open);
     }
@@ -1193,78 +1187,6 @@ impl ClipperBase {
     #[inline]
     pub fn pop_horz(&mut self) -> Option<usize> {
         self.sel.pop()
-    }
-
-    /// Build a Path64 from an OutRec's output points
-    ///
-    /// Rust-only helper, not a port of C++ `BuildPath64` and not used by the clipper; the
-    /// port is [`build_path64_from_outpt`] (engine_fns.rs).
-    /// It differs from that port: the winding is chosen from the area (positive unless
-    /// `reverse_solution`) instead of a `reverse` argument; a closed loop of zero area
-    /// returns `None`, even with three distinct collinear vertices; successive equal points
-    /// are not skipped as such, but unless `preserve_collinear` a pass removes collinear
-    /// vertices (duplicates included), treating even an open path as closed, so an open path
-    /// can lose an endpoint. Returns `None` for fewer than two points.
-    pub fn build_path64(&self, outrec: &OutRec) -> Option<Path64> {
-        let op_start = outrec.pts()?;
-        let cnt = point_count(op_start, &self.outpt_arena);
-        if cnt < 2 {
-            return None;
-        }
-
-        let reverse = if outrec.is_open {
-            false
-        } else {
-            let area = area_outpt(op_start, &self.outpt_arena);
-            if area == 0.0 {
-                return None;
-            }
-            (area < 0.0) != self.reverse_solution
-        };
-
-        let mut result = Path64::with_capacity(cnt);
-        if reverse {
-            let mut op = op_start;
-            loop {
-                result.push(self.outpt_arena[op].pt);
-                op = self.outpt_arena[op].prev_idx();
-                if op == op_start {
-                    break;
-                }
-            }
-        } else {
-            let op_next = self.outpt_arena[op_start].next_idx();
-            let mut op = op_next;
-            loop {
-                result.push(self.outpt_arena[op].pt);
-                op = self.outpt_arena[op].next_idx();
-                if op == op_next {
-                    break;
-                }
-            }
-        }
-
-        // Remove collinear if not preserving
-        if !self.preserve_collinear {
-            // Strip collinear points
-            let mut i = 0;
-            while i < result.len() && result.len() > 2 {
-                let prev = if i == 0 { result.len() - 1 } else { i - 1 };
-                let next = (i + 1) % result.len();
-                if is_collinear(result[prev], result[i], result[next]) {
-                    result.remove(i);
-                    i = i.saturating_sub(1);
-                } else {
-                    i += 1;
-                }
-            }
-        }
-
-        if result.len() < 2 {
-            None
-        } else {
-            Some(result)
-        }
     }
 }
 
@@ -3738,3 +3660,7 @@ impl ClipperBase {
 #[cfg(test)]
 #[path = "engine_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "engine_link_bounds_tests.rs"]
+mod link_bounds_tests;

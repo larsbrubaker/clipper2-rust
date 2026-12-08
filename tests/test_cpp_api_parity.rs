@@ -45,6 +45,15 @@ fn container() -> ReuseableDataContainer64 {
     c
 }
 
+/// Add paths as the given kind, through the method a caller would use
+fn add_as(c: &mut Clipper64, paths: &Paths64, kind: PathType, open: bool) {
+    match (kind, open) {
+        (PathType::Subject, false) => c.add_subject(paths),
+        (PathType::Subject, true) => c.add_open_subject(paths),
+        (PathType::Clip, _) => c.add_clip(paths),
+    }
+}
+
 fn add_direct(c: &mut Clipper64) {
     c.add_subject(&subjects());
     c.add_open_subject(&opens());
@@ -158,7 +167,6 @@ fn reuseable_data_mixes_with_added_paths() {
     let mut c = Clipper64::new();
     c.add_clip(&clips());
     c.add_reuseable_data(&open_only);
-    assert!(c.base.has_open_paths);
     expect(
         run(&mut c, ClipType::Difference, FillRule::NonZero),
         (
@@ -201,9 +209,6 @@ fn reuseable_data_container_clear_and_later_changes_leave_clippers_alone() {
 
     let mut empty = Clipper64::new();
     empty.add_reuseable_data(&data);
-    assert!(!empty.base.has_open_paths);
-    assert!(empty.base.minima_list.is_empty());
-    assert!(!empty.base.succeeded);
     assert!(empty.execute(
         ClipType::Union,
         FillRule::NonZero,
@@ -239,9 +244,9 @@ fn reuseable_data_equals_added_paths_on_random_input() {
                 1 => (PathType::Subject, true),
                 _ => (PathType::Clip, false),
             };
-            direct.base.add_paths(&paths, pt, open);
+            add_as(&mut direct, &paths, pt, open);
             if next(4) == 0 {
-                attached.base.add_paths(&paths, pt, open);
+                add_as(&mut attached, &paths, pt, open);
             } else {
                 let mut data = ReuseableDataContainer64::new();
                 data.add_paths(&paths, pt, open);

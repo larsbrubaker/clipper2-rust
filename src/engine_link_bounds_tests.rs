@@ -1,10 +1,8 @@
-// The compact 32-bit links of the public low-level engine types: what they
-// refuse, in release builds too, and how an unlinked point reads. C++ links by
-// pointer, so it has no counterpart.
+// The compact 32-bit links of the engine's node types: what they refuse, in
+// release builds too, and how an unlinked point reads. C++ links by pointer, so
+// it has no counterpart.
 
-#![forbid(unsafe_code)]
-
-use clipper2_rust::*;
+use super::*;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 fn panics(f: impl FnOnce()) -> bool {
