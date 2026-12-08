@@ -32,7 +32,7 @@ If you find it useful, here are a few ways to help keep development going:
 This port is **feature-complete** — it ports Clipper2 C++ 3.0.0, and its clipping, PolyTree and offsetting output has been verified against that C++ implementation (in the default floating-point environment described below). It keeps triangulation, which C++ 3.0.0 removed, and has no counterpart of the C++ `CLIPPER2_HI_PRECISION` build or C export header.
 
 - **709 tests** (492 unit + 211 integration + 6 doc tests), all passing, 0 ignored; 741 with the `using_z` feature, 716 with the `geo` feature
-- **Every C++ 3.0.0 test ported** with the C++ expected values and tolerances, except what tests things the crate does not have: the C export header, the `CLIPPER2_HI_PRECISION` build, and the parts of three tests that need other floating-point rounding modes, floating-point exception flags or `int32` coordinates (the random-paths test replays the C++ test binary's random inputs, with libc++'s generator ported into the test)
+- **Every C++ 3.0.0 test ported** with the C++ expected values and tolerances, except what tests things the crate does not have: the C export header, the `CLIPPER2_HI_PRECISION` build, and the parts of three tests that need other floating-point rounding modes, floating-point exception flags or `int32` coordinates (the random-paths test replays the C++ test binary's random inputs from a data file)
 - **Identical output, checked by `cargo test`**: `tests/test_cpp_parity.rs` runs 14,911 cases (boolean operations with every clip type and fill rule, open paths, PolyTrees, `ClipperD`, rings nested and split up to 3,000 deep, offsetting with every join and end type, rectangle clipping, simplification and Minkowski sums) and compares every output path with what the C++ library returned, including the order of paths, their start points and their orientation. `tests/cpp_parity/regenerate.sh` rebuilds the C++ results from upstream
 - **No stack overflow from deep input**: nothing in the crate calls itself to a depth the input decides. PolyTree nesting, the PolyTree walks and Ramer-Douglas-Peucker, which recurse in C++, run on a 128 KiB stack in the tests with rings nested thousands deep and trees 100,000 deep
 - **5 examples** demonstrating clipping, offsetting, rectangle clipping, z-callbacks, and benchmarking
@@ -255,8 +255,6 @@ Contributions are welcome! Please note:
 ## License
 
 This project is licensed under the [Boost Software License 1.0](https://www.boost.org/LICENSE_1_0.txt), the same license as the original Clipper2 C++ library.
-
-One test file contains third-party code under its own license: `tests/test_cpp_random_paths.rs` includes a Rust translation of part of libc++'s `uniform_int_distribution.h` (LLVM Project, `Apache-2.0 WITH LLVM-exception`; license text in `tests/LICENSE-LLVM.txt`), so that the random-paths test replays the C++ test's inputs. The published crate excludes `tests/`, so it contains no LLVM code.
 
 ## Acknowledgments
 

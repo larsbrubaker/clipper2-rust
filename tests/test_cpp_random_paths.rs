@@ -8,115 +8,74 @@ use clipper2_rust::core::*;
 use clipper2_rust::engine::ClipType;
 use clipper2_rust::engine_public::*;
 
-/// The input stream of the reference C++ test binary, which Apple clang builds
-/// against libc++: std::default_random_engine is minstd_rand there, and
-/// std::uniform_int_distribution<int> draws its bits through libc++'s
-/// __independent_bits_engine and rejects values beyond the range. Other
-/// standard libraries give other streams. test_random_paths pins its fingerprint.
-///
-/// Third-party code notice: `bits` and `next_int` are translated to Rust
-/// (modified) from libc++'s `__random/uniform_int_distribution.h` (the
-/// `__independent_bits_engine` constructor and `__eval(true_type)`, and
-/// `uniform_int_distribution::operator()`), as shipped with Apple clang 21
-/// (Xcode SDK). That file is "Part of the LLVM Project, under the Apache License
-/// v2.0 with LLVM Exceptions", and these two methods keep its license:
-/// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-/// The license text is tests/LICENSE-LLVM.txt, next to this file (its Apache-2.0
-/// with LLVM Exceptions part applies). The rest of this file is under the crate's
-/// license (BSL-1.0). `new` and `next_u32` are not translated from libc++: they
-/// are the standard's minstd_rand
-/// (linear_congruential_engine with multiplier 48271, increment 0, modulus
-/// 2^31 - 1, and its seeding rule).
-struct Rng {
-    state: u32,
+/// One iteration of the C++ test: the paths it generated and the clip type and fill rule
+/// it drew
+#[derive(Default)]
+struct Case {
+    subject: Paths64,
+    subject_open: Paths64,
+    clip: Paths64,
+    clip_type: i64,
+    fill_rule: i64,
 }
 
-impl Rng {
-    /// minstd_rand's modulus; its outputs are 1..=M-1
-    const M: u32 = 2_147_483_647;
-    /// libc++ _Rp: the number of engine outputs
-    const RP: u32 = Self::M - 1;
-    /// libc++ __m: floor(log2(_Rp))
-    const LOG2_RP: u32 = 30;
-
-    fn new(seed: u32) -> Self {
-        let state = seed % Self::M;
-        Self {
-            state: if state == 0 { 1 } else { state },
-        }
-    }
-
-    /// minstd_rand: x = 48271 * x mod (2^31 - 1)
-    fn next_u32(&mut self) -> u32 {
-        self.state = (u64::from(self.state) * 48271 % u64::from(Self::M)) as u32;
-        self.state
-    }
-
-    /// libc++ __independent_bits_engine<minstd_rand, uint32_t>(rng, w)()
-    fn bits(&mut self, w: u32) -> u32 {
-        let mut n = w / Self::LOG2_RP + u32::from(w % Self::LOG2_RP != 0);
-        let mut w0 = w / n;
-        let shifted = |w0: u32| if w0 < 32 { (Self::RP >> w0) << w0 } else { 0 };
-        let mut y0 = shifted(w0);
-        if Self::RP - y0 > y0 / n {
-            n += 1;
-            w0 = w / n;
-            y0 = shifted(w0);
-        }
-        let n0 = n - w % n;
-        let y1 = if w0 < 31 {
-            (Self::RP >> (w0 + 1)) << (w0 + 1)
-        } else {
-            0
+/// The inputs of the C++ test binary, from tests/data/random_paths.txt.
+///
+/// C++ generates them with std::default_random_engine and
+/// std::uniform_int_distribution, whose streams depend on the standard library, and
+/// draws a first point's coordinates in an order that depends on the compiler. The
+/// file holds what Apple clang with libc++ gives, written by
+/// tests/cpp_parity/random_paths_inputs.cpp, which also describes the format.
+fn load_cases() -> Vec<Case> {
+    let path = format!("{}/tests/data/random_paths.txt", env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
+    let mut cases: Vec<Case> = Vec::new();
+    for (line_idx, line) in text.lines().enumerate() {
+        let mut fields = line.split(' ');
+        let kind = fields.next().unwrap();
+        let mut number = || -> i64 {
+            let field = fields.next();
+            field
+                .and_then(|f| f.parse().ok())
+                .unwrap_or_else(|| panic!("{path}:{}: expected a number", line_idx + 1))
         };
-        let mask0 = if w0 > 0 { u32::MAX >> (32 - w0) } else { 0 };
-        let mask1 = if w0 < 31 {
-            u32::MAX >> (32 - (w0 + 1))
-        } else {
-            u32::MAX
-        };
-        let mut sp: u32 = 0;
-        for k in 0..n {
-            let (y, width, mask) = if k < n0 {
-                (y0, w0, mask0)
-            } else {
-                (y1, w0 + 1, mask1)
-            };
-            let u = loop {
-                let u = self.next_u32() - 1;
-                if u < y {
-                    break u;
-                }
-            };
-            sp = if width < 32 { sp << width } else { 0 };
-            sp = sp.wrapping_add(u & mask);
+        if kind == "case" {
+            cases.push(Case {
+                clip_type: number(),
+                fill_rule: number(),
+                ..Case::default()
+            });
+            continue;
         }
-        sp
-    }
-
-    /// C++ GenerateRandomInt: libc++ std::uniform_int_distribution<int>(min, max)
-    fn next_int(&mut self, min: i32, max: i32) -> i32 {
-        if min == max {
-            return min;
+        let point_count = number() as usize;
+        let mut points = Path64::with_capacity(point_count);
+        if point_count > 0 {
+            points.push(Point64::new(number(), number()));
         }
-        let rp = (max as u32).wrapping_sub(min as u32).wrapping_add(1);
-        if rp == 1 {
-            return min;
+        let deltas = fields.next().unwrap_or("").as_bytes();
+        assert_eq!(
+            deltas.len(),
+            2 * point_count.saturating_sub(1),
+            "{path}:{}",
+            line_idx + 1
+        );
+        let delta = |digit: u8| i64::from((digit as char).to_digit(11).unwrap()) - 5;
+        for pair in deltas.chunks(2) {
+            let prev = *points.last().unwrap();
+            points.push(Point64::new(
+                prev.x + delta(pair[0]),
+                prev.y + delta(pair[1]),
+            ));
         }
-        if rp == 0 {
-            return self.bits(32) as i32;
-        }
-        let mut w = 32 - rp.leading_zeros() - 1;
-        if rp & (u32::MAX >> (32 - w)) != 0 {
-            w += 1;
-        }
-        loop {
-            let u = self.bits(w);
-            if u < rp {
-                return u.wrapping_add(min as u32) as i32;
-            }
+        let case = cases.last_mut().unwrap();
+        match kind {
+            "s" => case.subject.push(points),
+            "o" => case.subject_open.push(points),
+            "c" => case.clip.push(points),
+            _ => panic!("{path}:{}: unknown line kind {kind:?}", line_idx + 1),
         }
     }
+    cases
 }
 
 /// FNV-1a 64 over the little-endian bytes of each value as i64, as the
@@ -143,49 +102,27 @@ impl Fingerprint {
     }
 }
 
-/// C++ GenerateRandomPaths. Its first point's two coordinates are drawn x then
-/// y, as Clang evaluates emplace_back's arguments (GCC draws them in reverse)
-fn generate_random_paths(rng: &mut Rng, min_path_count: i32, max_complexity: i32) -> Paths64 {
-    let path_count = rng.next_int(min_path_count, max_complexity);
-    let mut result = Vec::with_capacity(path_count.max(0) as usize);
-    for _ in 0..path_count {
-        let path_length = rng.next_int(0, max_complexity.max(0));
-        let mut path = Vec::with_capacity(path_length.max(0) as usize);
-        for _ in 0..path_length {
-            if path.is_empty() {
-                let x = rng.next_int(-max_complexity, max_complexity * 2);
-                let y = rng.next_int(-max_complexity, max_complexity * 2);
-                path.push(Point64::new(x as i64, y as i64));
-            } else {
-                let prev = *path.last().unwrap();
-                let dx = rng.next_int(-5, 5);
-                let dy = rng.next_int(-5, 5);
-                path.push(Point64::new(prev.x + dx as i64, prev.y + dy as i64));
-            }
-        }
-        result.push(path);
-    }
-    result
-}
-
 #[test]
 fn test_random_paths() {
-    let mut rng = Rng::new(42);
+    let cases = load_cases();
     let mut fingerprint = Fingerprint(0xcbf29ce484222325);
 
     // C++ runs 750 unless DEBUG is defined, which its CMake build never does
-    for i in 0..750 {
-        let max_complexity = (i / 10).max(1);
-        let subject = generate_random_paths(&mut rng, 1, max_complexity);
-        let subject_open = generate_random_paths(&mut rng, 0, max_complexity);
-        let clip = generate_random_paths(&mut rng, 0, max_complexity);
-        let ct_val = rng.next_int(0, 4);
-        let fr_val = rng.next_int(0, 3);
-        fingerprint.mix_paths(&subject);
-        fingerprint.mix_paths(&subject_open);
-        fingerprint.mix_paths(&clip);
-        fingerprint.mix(ct_val.into());
-        fingerprint.mix(fr_val.into());
+    assert_eq!(cases.len(), 750);
+    for (i, case) in cases.iter().enumerate() {
+        let Case {
+            subject,
+            subject_open,
+            clip,
+            clip_type: ct_val,
+            fill_rule: fr_val,
+        } = case;
+        let (ct_val, fr_val) = (*ct_val, *fr_val);
+        fingerprint.mix_paths(subject);
+        fingerprint.mix_paths(subject_open);
+        fingerprint.mix_paths(clip);
+        fingerprint.mix(ct_val);
+        fingerprint.mix(fr_val);
         if i == 0 {
             // the C++ driver's first iteration: one 1-point subject, no open
             // paths, one clip, Intersection, EvenOdd
@@ -214,9 +151,9 @@ fn test_random_paths() {
         let mut solution_open = Paths64::new();
         {
             let mut c = Clipper64::new();
-            c.add_subject(&subject);
-            c.add_open_subject(&subject_open);
-            c.add_clip(&clip);
+            c.add_subject(subject);
+            c.add_open_subject(subject_open);
+            c.add_clip(clip);
             c.execute(ct, fr, &mut solution, Some(&mut solution_open));
         }
         let area_p = area_paths(&solution) as i64;
@@ -226,9 +163,9 @@ fn test_random_paths() {
         let mut solution_polytree_open = Paths64::new();
         {
             let mut c = Clipper64::new();
-            c.add_subject(&subject);
-            c.add_open_subject(&subject_open);
-            c.add_clip(&clip);
+            c.add_subject(subject);
+            c.add_open_subject(subject_open);
+            c.add_clip(clip);
             c.execute_tree(ct, fr, &mut solution_polytree, &mut solution_polytree_open);
         }
         let solution_polytree_paths = clipper2_rust::poly_tree_to_paths64(&solution_polytree);
@@ -241,9 +178,7 @@ fn test_random_paths() {
         );
     }
     // the inputs of all 750 iterations equal those of the C++ test binary, as
-    // a driver running the C++ generators, built by Apple clang 21 with libc++,
+    // tests/cpp_parity/random_paths_inputs.cpp, built by Apple clang 21 with libc++,
     // fingerprinted them
     assert_eq!(fingerprint.0, 0xe467fe560de88502);
-    // and the engine is where C++ left it
-    assert_eq!(rng.next_u32(), 512108465);
 }
