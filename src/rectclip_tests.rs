@@ -423,3 +423,12 @@ fn test_get_segment_intersection_large_coords_i128() {
         );
     }
 }
+
+#[test]
+fn test_rect_clip_lines_rect_near_i64_max_does_not_overflow() {
+    // Robustness only: beyond MAX_COORD, where C++ is undefined (its unused line-clipper
+    // midpoint overflows). The line clipper never reads a midpoint, so it doesn't compute one.
+    let rect = Rect64::new(i64::MAX - 4, 0, i64::MAX - 1, 4);
+    let line = vec![Point64::new(i64::MAX - 3, 1), Point64::new(i64::MAX - 2, 1)];
+    assert_eq!(crate::rect_clip_line_64(&rect, &line), vec![line]);
+}

@@ -4,11 +4,14 @@
 // from clipper.engine.cpp (SetZ), and the ClipperD descaling proxy from
 // clipper.engine.h (ZCB).
 
-use crate::clipper::{make_path64, make_path_z, make_path_zd};
-use crate::core::{get_segment_intersect_pt, mid_point, Point64, PointD};
+use crate::clipper::{
+    make_path64, make_path_z, make_path_zd, poly_tree_to_paths64, poly_tree_to_paths_d,
+};
+use crate::core::{get_line_intersect_pt, mid_point, transform_paths, Point64, PointD};
 use crate::engine::ClipType;
-use crate::engine_public::{Clipper64, ClipperD};
+use crate::engine_public::{Clipper64, ClipperD, PolyTree64, PolyTreeD};
 use crate::{FillRule, Paths64, PathsD};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 // ----------------------------------------------------------------------------
 // Point z semantics (clipper.core.h)
@@ -44,10 +47,10 @@ fn test_point_scale_preserves_z() {
 }
 
 #[test]
-fn test_segment_intersect_pt_zeroes_z() {
-    // C++ GetSegmentIntersectPt explicitly writes ip.z = 0
+fn test_line_intersect_pt_zeroes_z() {
+    // C++ GetLineIntersectPt explicitly writes ip.z = 0
     let mut ip = Point64::new_z(0, 0, 77);
-    let found = get_segment_intersect_pt(
+    let found = get_line_intersect_pt(
         Point64::new(0, 0),
         Point64::new(10, 10),
         Point64::new(0, 10),
@@ -73,6 +76,394 @@ fn test_make_path_zd() {
     assert_eq!(path.len(), 2);
     assert_eq!(path[0].z, 3);
     assert_eq!(path[1].z, -6);
+}
+
+// ----------------------------------------------------------------------------
+// Execute cleans up however it exits (clipper.engine.h CleanUpOnExit)
+// ----------------------------------------------------------------------------
+
+/// the payload of the z callback's panic
+struct ZCallbackPanic;
+
+#[test]
+fn test_execute_after_z_callback_throws() {
+    // a clipper must be left clean when a panic escapes execute
+    let subject = vec![
+        make_path64(&[0, 0, 100, 0, 100, 100, 0, 100]),
+        make_path64(&[50, 50, 150, 50, 150, 150, 50, 150]),
+    ];
+    let clip = vec![make_path64(&[20, -10, 80, -10, 80, 200, 20, 200])];
+
+    let mut fresh = Clipper64::new();
+    fresh.add_subject(&subject);
+    fresh.add_clip(&clip);
+    let mut expected = Paths64::new();
+    fresh.execute(ClipType::Xor, FillRule::NonZero, &mut expected, None);
+
+    let mut clipper = Clipper64::new();
+    clipper.add_subject(&subject);
+    clipper.add_clip(&clip);
+    let mut calls = 0;
+    clipper.set_z_callback(move |_, _, _, _, _| {
+        calls += 1;
+        if calls == 3 {
+            std::panic::panic_any(ZCallbackPanic);
+        }
+    });
+    let mut solution = Paths64::new();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        clipper.execute(ClipType::Xor, FillRule::NonZero, &mut solution, None)
+    }));
+    // the callback's own panic, as C++ expects its std::runtime_error
+    let payload = result.expect_err("the third z callback panics");
+    assert!(payload.downcast_ref::<ZCallbackPanic>().is_some());
+
+    clipper.clear_z_callback();
+    clipper.execute(ClipType::Xor, FillRule::NonZero, &mut solution, None);
+    assert_eq!(solution, expected);
+    assert_eq!(xyz(&solution), two_squares_xor_clip());
+}
+
+/// Exact C++ 0812644 output of the Xor the panic tests retry: the same four
+/// paths from all four execute overloads (all root children in the trees)
+fn two_squares_xor_clip() -> Vec<Vec<(i64, i64, i64)>> {
+    [
+        &[50, 150, 80, 150, 80, 200, 20, 200, 20, 100, 50, 100][..],
+        &[100, 50, 150, 50, 150, 150, 80, 150, 80, 0, 100, 0],
+        &[20, 100, 0, 100, 0, 0, 20, 0],
+        &[80, 0, 20, 0, 20, -10, 80, -10],
+    ]
+    .iter()
+    .map(|path| path.chunks(2).map(|c| (c[0], c[1], 0)).collect())
+    .collect()
+}
+
+#[test]
+fn test_execute_tree_and_clipper_d_after_z_callback_panics() {
+    // the same guard covers Clipper64::execute_tree and both ClipperD executes
+    let subject = vec![
+        make_path64(&[0, 0, 100, 0, 100, 100, 0, 100]),
+        make_path64(&[50, 50, 150, 50, 150, 150, 50, 150]),
+    ];
+    let clip = vec![make_path64(&[20, -10, 80, -10, 80, 200, 20, 200])];
+    let panic_at_third = || {
+        let mut calls = 0;
+        move || {
+            calls += 1;
+            if calls == 3 {
+                panic!("Z callback");
+            }
+        }
+    };
+
+    let tree_of = |clipper: &mut Clipper64| {
+        let (mut tree, mut open) = (PolyTree64::new(), Paths64::new());
+        clipper.execute_tree(ClipType::Xor, FillRule::NonZero, &mut tree, &mut open);
+        poly_tree_to_paths64(&tree)
+    };
+    let mut fresh = Clipper64::new();
+    fresh.add_subject(&subject);
+    fresh.add_clip(&clip);
+    let expected = tree_of(&mut fresh);
+    let mut clipper = Clipper64::new();
+    clipper.add_subject(&subject);
+    clipper.add_clip(&clip);
+    let mut hit = panic_at_third();
+    clipper.set_z_callback(move |_, _, _, _, _| hit());
+    assert!(catch_unwind(AssertUnwindSafe(|| tree_of(&mut clipper))).is_err());
+    clipper.clear_z_callback();
+    assert_eq!(tree_of(&mut clipper), expected);
+    let (mut tree, mut open) = (PolyTree64::new(), Paths64::new());
+    clipper.execute_tree(ClipType::Xor, FillRule::NonZero, &mut tree, &mut open);
+    assert!(open.is_empty());
+    assert_eq!(tree.root().count(), 4);
+    assert!(tree
+        .root()
+        .children()
+        .iter()
+        .all(|&c| tree.nodes[c].count() == 0));
+    assert_eq!(xyz(&poly_tree_to_paths64(&tree)), two_squares_xor_clip());
+
+    let subject_d: PathsD = transform_paths(&subject);
+    let clip_d: PathsD = transform_paths(&clip);
+    let paths_of = |clipper: &mut ClipperD| {
+        let mut solution = PathsD::new();
+        clipper.execute(ClipType::Xor, FillRule::NonZero, &mut solution, None);
+        solution
+    };
+    let tree_d_of = |clipper: &mut ClipperD| {
+        let (mut tree, mut open) = (PolyTreeD::new(), PathsD::new());
+        clipper.execute_tree(ClipType::Xor, FillRule::NonZero, &mut tree, &mut open);
+        poly_tree_to_paths_d(&tree)
+    };
+    let new_d = || {
+        let mut clipper = ClipperD::new(2);
+        clipper.add_subject(&subject_d);
+        clipper.add_clip(&clip_d);
+        clipper
+    };
+    let (expected_d, expected_tree_d) = (paths_of(&mut new_d()), tree_d_of(&mut new_d()));
+    for use_tree in [false, true] {
+        let mut clipper = new_d();
+        let mut hit = panic_at_third();
+        clipper.set_z_callback(move |_, _, _, _, _| hit());
+        let run = |clipper: &mut ClipperD| {
+            if use_tree {
+                tree_d_of(clipper)
+            } else {
+                paths_of(clipper)
+            }
+        };
+        assert!(catch_unwind(AssertUnwindSafe(|| run(&mut clipper))).is_err());
+        clipper.clear_z_callback();
+        let expected = if use_tree {
+            &expected_tree_d
+        } else {
+            &expected_d
+        };
+        assert_eq!(&run(&mut clipper), expected);
+        let cpp: Vec<Vec<(f64, f64, i64)>> = two_squares_xor_clip()
+            .iter()
+            .map(|path| {
+                path.iter()
+                    .map(|&(x, y, z)| (x as f64, y as f64, z))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(xyz_d(&run(&mut clipper)), cpp);
+        if use_tree {
+            let (mut tree, mut open) = (PolyTreeD::new(), PathsD::new());
+            clipper.execute_tree(ClipType::Xor, FillRule::NonZero, &mut tree, &mut open);
+            assert!(open.is_empty());
+            assert_eq!(tree.root().count(), 4);
+            assert!(tree
+                .root()
+                .children()
+                .iter()
+                .all(|&c| tree.nodes[c].count() == 0));
+        }
+    }
+}
+
+#[test]
+fn test_clear_z_callback_unregisters() {
+    let subject = pentagram();
+    let mut c64 = Clipper64::new();
+    c64.add_subject(&subject);
+    c64.set_z_callback(|_, _, _, _, _| panic!("cleared callback was called"));
+    c64.clear_z_callback();
+    let mut solution = Paths64::new();
+    assert!(c64.execute(ClipType::Union, FillRule::NonZero, &mut solution, None));
+    assert!(solution.iter().flatten().all(|pt| pt.z == 0));
+
+    let mut cd = ClipperD::new(2);
+    cd.add_subject(&transform_paths(&subject));
+    cd.set_z_callback(|_, _, _, _, _| panic!("cleared callback was called"));
+    cd.clear_z_callback();
+    let mut solution = PathsD::new();
+    assert!(cd.execute(ClipType::Union, FillRule::NonZero, &mut solution, None));
+    assert!(solution.iter().flatten().all(|pt| pt.z == 0));
+}
+
+fn xyz(paths: &Paths64) -> Vec<Vec<(i64, i64, i64)>> {
+    paths
+        .iter()
+        .map(|path| path.iter().map(|p| (p.x, p.y, p.z)).collect())
+        .collect()
+}
+
+fn xyz_d(paths: &PathsD) -> Vec<Vec<(f64, f64, i64)>> {
+    paths
+        .iter()
+        .map(|path| path.iter().map(|p| (p.x, p.y, p.z)).collect())
+        .collect()
+}
+
+#[test]
+fn test_panic_during_sweep_keeps_previous_outputs() {
+    // C++ 0812644 clears these outputs only after the sweep succeeds
+    // (Clipper64's flat paths are the exception, cleared on entry)
+    let subject = vec![make_path64(&[0, 0, 100, 0, 100, 100, 0, 100])];
+    let clip = vec![make_path64(&[20, -10, 80, -10, 80, 200, 20, 200])];
+    let seed = vec![make_path64(&[1, 2, 3, 4, 5, 6])];
+    let seed_d: PathsD = transform_paths(&seed);
+    let new_64 = || {
+        let mut c = Clipper64::new();
+        c.add_subject(&subject);
+        c.add_clip(&clip);
+        c.set_z_callback(|_, _, _, _, _| panic!("Z callback"));
+        c
+    };
+    let new_d = || {
+        let mut c = ClipperD::new(2);
+        c.add_subject(&transform_paths(&subject));
+        c.add_clip(&transform_paths(&clip));
+        c.set_z_callback(|_, _, _, _, _| panic!("Z callback"));
+        c
+    };
+
+    let (mut closed, mut open) = (seed.clone(), seed.clone());
+    assert!(catch_unwind(AssertUnwindSafe(|| new_64().execute(
+        ClipType::Intersection,
+        FillRule::NonZero,
+        &mut closed,
+        Some(&mut open)
+    )))
+    .is_err());
+    assert!(closed.is_empty() && open.is_empty());
+
+    let mut tree = PolyTree64::new();
+    tree.add_child(0, seed[0].clone());
+    let mut open = seed.clone();
+    assert!(catch_unwind(AssertUnwindSafe(|| new_64().execute_tree(
+        ClipType::Intersection,
+        FillRule::NonZero,
+        &mut tree,
+        &mut open
+    )))
+    .is_err());
+    assert_eq!(xyz(&poly_tree_to_paths64(&tree)), xyz(&seed));
+    assert_eq!(xyz(&open), xyz(&seed));
+
+    let (mut closed, mut open) = (seed_d.clone(), seed_d.clone());
+    assert!(catch_unwind(AssertUnwindSafe(|| new_d().execute(
+        ClipType::Intersection,
+        FillRule::NonZero,
+        &mut closed,
+        Some(&mut open)
+    )))
+    .is_err());
+    assert_eq!(xyz_d(&closed), xyz_d(&seed_d));
+    assert_eq!(xyz_d(&open), xyz_d(&seed_d));
+
+    let mut tree = PolyTreeD::new();
+    tree.set_scale(0.25);
+    tree.add_child(0, seed_d[0].clone());
+    let mut open = seed_d.clone();
+    assert!(catch_unwind(AssertUnwindSafe(|| new_d().execute_tree(
+        ClipType::Intersection,
+        FillRule::NonZero,
+        &mut tree,
+        &mut open
+    )))
+    .is_err());
+    assert_eq!(tree.root().scale(), 0.25);
+    assert_eq!(xyz_d(&poly_tree_to_paths_d(&tree)), xyz_d(&seed_d));
+    assert_eq!(xyz_d(&open), xyz_d(&seed_d));
+}
+
+#[test]
+fn test_panic_during_building_keeps_emitted_paths() {
+    // the 9th and last callback comes from splitting a self-intersection while
+    // the output is built; C++ 733d8da has by then handed over one square and
+    // the open line
+    let subject = vec![
+        make_path64(&[18, 3, 7, 5, 0, 11, 12, 10]),
+        make_path64(&[19, 17, 4, 14, 10, 3]),
+        make_path64(&[100, 100, 110, 100, 110, 110, 100, 110]),
+    ];
+    let open_subject = vec![make_path64(&[120, 101, 130, 101])];
+    let clip = vec![
+        make_path64(&[16, 10, 5, 11, 12, 7]),
+        make_path64(&[80, 80, 140, 80, 140, 140, 80, 140]),
+    ];
+    let square = vec![vec![
+        (110, 110, 0),
+        (100, 110, 0),
+        (100, 100, 0),
+        (110, 100, 0),
+    ]];
+    let line = vec![vec![(120, 101, 0), (130, 101, 0)]];
+    // ClipperD(2) scales by 128, so dividing by 128 gives the same sweep
+    let down = |paths: &Paths64| -> PathsD {
+        paths
+            .iter()
+            .map(|path| {
+                path.iter()
+                    .map(|p| PointD::new_z(p.x as f64 / 128.0, p.y as f64 / 128.0, p.z))
+                    .collect()
+            })
+            .collect()
+    };
+    let square_d = down(&vec![make_path64(&[
+        110, 110, 100, 110, 100, 100, 110, 100,
+    ])]);
+    let line_d = down(&open_subject);
+    let panic_at_ninth = || {
+        let mut calls = 0;
+        move || {
+            calls += 1;
+            if calls == 9 {
+                panic!("Z callback");
+            }
+        }
+    };
+
+    for use_tree in [false, true] {
+        let mut c = Clipper64::new();
+        c.add_subject(&subject);
+        c.add_open_subject(&open_subject);
+        c.add_clip(&clip);
+        let mut hit = panic_at_ninth();
+        c.set_z_callback(move |_, _, _, _, _| hit());
+        let (mut closed, mut tree, mut open) = (Paths64::new(), PolyTree64::new(), Paths64::new());
+        let (ct, fr) = (ClipType::Intersection, FillRule::EvenOdd);
+        assert!(catch_unwind(AssertUnwindSafe(|| if use_tree {
+            c.execute_tree(ct, fr, &mut tree, &mut open)
+        } else {
+            c.execute(ct, fr, &mut closed, Some(&mut open))
+        }))
+        .is_err());
+        if use_tree {
+            closed = poly_tree_to_paths64(&tree);
+        }
+        assert_eq!(xyz(&closed), square, "tree: {}", use_tree);
+        assert_eq!(xyz(&open), line, "tree: {}", use_tree);
+
+        let mut c = ClipperD::new(2);
+        c.add_subject(&down(&subject));
+        c.add_open_subject(&down(&open_subject));
+        c.add_clip(&down(&clip));
+        let mut hit = panic_at_ninth();
+        c.set_z_callback(move |_, _, _, _, _| hit());
+        let (mut closed, mut tree, mut open) = (PathsD::new(), PolyTreeD::new(), PathsD::new());
+        assert!(catch_unwind(AssertUnwindSafe(|| if use_tree {
+            c.execute_tree(ct, fr, &mut tree, &mut open)
+        } else {
+            c.execute(ct, fr, &mut closed, Some(&mut open))
+        }))
+        .is_err());
+        if use_tree {
+            assert_eq!(tree.root().scale(), 1.0 / 128.0);
+            closed = poly_tree_to_paths_d(&tree);
+        }
+        assert_eq!(xyz_d(&closed), xyz_d(&square_d), "tree: {}", use_tree);
+        assert_eq!(xyz_d(&open), xyz_d(&line_d), "tree: {}", use_tree);
+    }
+}
+
+#[test]
+fn test_offset_panic_keeps_finished_paths_in_flat_output() {
+    // C++ 0812644 offsets straight into the caller's paths
+    let mut offset = ClipperOffset::new_default();
+    offset.add_paths(
+        &vec![
+            vec![Point64::new_z(0, 0, 1)],
+            vec![Point64::new_z(100, 100, 2)],
+        ],
+        JoinType::Square,
+        EndType::Polygon,
+    );
+    offset.set_delta_callback(Some(Box::new(|path, _, _, _| {
+        assert!(path[0].x == 0, "delta callback");
+        10.0
+    })));
+    let mut solution = vec![make_path64(&[1, 2, 3, 4, 5, 6])];
+    assert!(catch_unwind(AssertUnwindSafe(|| offset.execute(1.0, &mut solution))).is_err());
+    assert_eq!(
+        xyz(&solution),
+        vec![vec![(-10, -10, 1), (10, -10, 1), (10, 10, 1), (-10, 10, 1)]]
+    );
 }
 
 // ----------------------------------------------------------------------------
@@ -341,6 +732,37 @@ fn test_inflate_polygon_bevel_preserves_z() {
 }
 
 #[test]
+fn test_offsets_square_join_keeps_z() {
+    // a square join's two corner vertices are built from one input vertex, so both must keep its z
+    let square = make_path_z(&[0, 0, 1, 100, 0, 2, 100, 100, 3, 0, 100, 4]);
+    let solution = inflate_paths_64(
+        &vec![square.clone()],
+        10.0,
+        JoinType::Square,
+        EndType::Polygon,
+        2.0,
+        0.0,
+    );
+    assert_eq!(solution.len(), 1);
+    assert_eq!(solution[0].len(), 8);
+
+    for pt in &solution[0] {
+        let corner = if pt.x < 50 {
+            if pt.y < 50 {
+                square[0]
+            } else {
+                square[3]
+            }
+        } else if pt.y < 50 {
+            square[1]
+        } else {
+            square[2]
+        };
+        assert_eq!(pt.z, corner.z, "{},{}", pt.x, pt.y);
+    }
+}
+
+#[test]
 fn test_inflate_open_path_round_preserves_z() {
     // Open-path caps are emitted via GetPerpendic/DoRound, which carry z
     let subject = vec![make_path_z(&[0, 0, 4, 100, 0, 4])];
@@ -393,4 +815,124 @@ fn test_offset_user_z_callback_fires_at_crossings() {
         flagged > 0,
         "union crossings must invoke the user z callback"
     );
+}
+
+#[test]
+fn test_cpp_parity_single_point_open_path_clipper_d_z() {
+    // exact C++ 0812644 output: the point made at the touching vertex has z 0
+    let subjects = vec![make_path_zd(&[
+        29.0, 14.5, 11.0, 26.5, 15.5, 12.0, 14.0, 20.5, 13.0,
+    ])];
+    let open_subjects = vec![make_path_zd(&[
+        26.0, 28.0, 21.0, 26.0, 15.5, 22.0, 28.0, 18.0, 23.0,
+    ])];
+    let mut clipper = ClipperD::new(0);
+    clipper.add_subject(&subjects);
+    clipper.add_open_subject(&open_subjects);
+    let (mut closed, mut open) = (PathsD::new(), PathsD::new());
+    assert!(clipper.execute(
+        ClipType::Union,
+        FillRule::EvenOdd,
+        &mut closed,
+        Some(&mut open)
+    ));
+    let xyz: Vec<Vec<(f64, f64, i64)>> = open
+        .iter()
+        .map(|path| path.iter().map(|p| (p.x, p.y, p.z)).collect())
+        .collect();
+    assert_eq!(
+        xyz,
+        vec![
+            vec![(26.0, 28.0, 21), (26.0, 15.5, 0)],
+            vec![(26.0, 15.5, 0), (28.0, 18.0, 23)],
+            vec![(26.0, 15.5, 0)],
+        ]
+    );
+}
+
+// ----------------------------------------------------------------------------
+// Offset orientation (exact C++ 64a9ecc output, with z)
+// ----------------------------------------------------------------------------
+
+#[test]
+fn test_offset_reversed_group_keeps_z() {
+    let square = make_path_z(&[0, 0, 1, 0, 100, 2, 100, 100, 3, 100, 0, 4]);
+    let mut co = ClipperOffset::new_default();
+    co.add_path(&square, JoinType::Miter, EndType::Polygon);
+    let mut solution = Paths64::new();
+    co.execute(10.0, &mut solution);
+    assert_eq!(
+        xyz(&solution),
+        vec![vec![
+            (110, 110, 3),
+            (-10, 110, 2),
+            (-10, -10, 1),
+            (110, -10, 4)
+        ]]
+    );
+    co.execute(0.0, &mut solution);
+    assert_eq!(
+        xyz(&solution),
+        vec![vec![(100, 100, 3), (0, 100, 2), (0, 0, 1), (100, 0, 4)]]
+    );
+}
+
+#[test]
+fn test_offset_keep_grown_regions_z() {
+    // the union that keeps what grew installs the same z callbacks as the finishing union
+    let line = make_path_z(&[0, 0, 3, 100, 0, 4]);
+    let callback = || -> crate::offset::DeltaCallback64 {
+        Box::new(|_, _, j, _| if j == 0 { -20.0 } else { 10.0 })
+    };
+    let mut co = ClipperOffset::new_default();
+    co.add_path(&line, JoinType::Miter, EndType::Polygon);
+    let mut solution = Paths64::new();
+    co.execute_with_callback(callback(), &mut solution);
+    assert_eq!(
+        xyz(&solution),
+        vec![vec![(110, 10, 4), (67, 0, 3), (110, -10, 4)]]
+    );
+
+    let mut co = ClipperOffset::new_default();
+    co.set_z_callback(|_, _, _, _, pt| pt.z = 99);
+    co.add_path(
+        &make_path64(&[0, 0, 100, 0]),
+        JoinType::Miter,
+        EndType::Polygon,
+    );
+    co.execute_with_callback(callback(), &mut solution);
+    assert_eq!(
+        xyz(&solution),
+        vec![vec![(110, 10, 0), (67, 0, 99), (110, -10, 0)]]
+    );
+}
+
+// From TestPolygons.cpp - TestZCallbackAtCrossingJoin (PolyClipping/Clipper2#16)
+#[test]
+fn test_z_callback_at_crossing_join() {
+    // (2,2) is created by CheckJoinRight after the crossing of subject (2,3)-(0,0) and clip
+    // (0,5)-(3,0)
+    let subject = vec![
+        make_path_z(&[0, 2, 1, 2, 3, 2, 0, 0, 3]),
+        make_path_z(&[0, 5, 4, 3, 3, 5, 0, 0, 6]),
+    ];
+    let clip = vec![make_path_z(&[3, 0, 7, 2, 4, 8, 0, 5, 9])];
+
+    let mut clipper = Clipper64::new();
+    clipper.set_z_callback(|e1bot, e1top, e2bot, e2top, pt| {
+        pt.z = e1bot.z * 1000 + e1top.z * 100 + e2bot.z * 10 + e2top.z;
+    });
+    clipper.add_subject(&subject);
+    clipper.add_clip(&clip);
+    let mut solution = Paths64::new();
+    clipper.execute(
+        ClipType::Intersection,
+        FillRule::NonZero,
+        &mut solution,
+        None,
+    );
+
+    assert_eq!(solution.len(), 1);
+    assert_eq!(solution[0], make_path64(&[2, 4, 0, 5, 2, 2]));
+    assert_eq!(solution[0][2].z, 2397);
 }

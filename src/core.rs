@@ -211,15 +211,28 @@ where
             z: 0,
         }
     }
+}
 
-    /// Negate a point
+impl<T> Point<T>
+where
+    T: Copy + std::ops::Neg<Output = T>,
+{
+    /// Negate a point; the result's z is 0
+    /// Direct port from clipper.core.h Point::operator-()
     pub fn negate(self) -> Self {
         Self {
-            x: T::zero() - self.x,
-            y: T::zero() - self.y,
+            x: -self.x,
+            y: -self.y,
             #[cfg(feature = "using_z")]
             z: 0,
         }
+    }
+
+    /// Negate x and y, keeping z
+    /// Direct port from clipper.core.h Point::Negate
+    pub fn negate_in_place(&mut self) {
+        self.x = -self.x;
+        self.y = -self.y;
     }
 }
 
@@ -267,12 +280,51 @@ where
 
 impl<T> std::ops::Neg for Point<T>
 where
-    T: Num + Copy,
+    T: Copy + std::ops::Neg<Output = T>,
 {
     type Output = Self;
 
     fn neg(self) -> Self::Output {
         self.negate()
+    }
+}
+
+/// Scale a point; integer coordinates round half away from zero, and z is kept.
+/// Provided for the types that implement [`FromF64`]: `Point64` and `PointD`
+/// Direct port from clipper.core.h Point::operator*(double)
+impl<T> std::ops::Mul<f64> for Point<T>
+where
+    T: Copy + ToF64 + FromF64,
+{
+    type Output = Self;
+
+    fn mul(self, scale: f64) -> Self {
+        Self {
+            x: T::from_f64(self.x.to_f64() * scale),
+            y: T::from_f64(self.y.to_f64() * scale),
+            #[cfg(feature = "using_z")]
+            z: self.z,
+        }
+    }
+}
+
+/// C++ std::min: `a` unless `b < a`, so `a` on a tie or an unordered pair
+#[inline]
+fn std_min<T: PartialOrd>(a: T, b: T) -> T {
+    if b < a {
+        b
+    } else {
+        a
+    }
+}
+
+/// C++ std::max: `a` unless `a < b`, so `a` on a tie or an unordered pair
+#[inline]
+fn std_max<T: PartialOrd>(a: T, b: T) -> T {
+    if a < b {
+        b
+    } else {
+        a
     }
 }
 
@@ -378,28 +430,8 @@ where
     /// Check if this rectangle intersects with another
     /// Direct port from clipper.core.h line 372
     pub fn intersects(&self, rec: &Rect<T>) -> bool {
-        let max_left = if self.left > rec.left {
-            self.left
-        } else {
-            rec.left
-        };
-        let min_right = if self.right < rec.right {
-            self.right
-        } else {
-            rec.right
-        };
-        let max_top = if self.top > rec.top {
-            self.top
-        } else {
-            rec.top
-        };
-        let min_bottom = if self.bottom < rec.bottom {
-            self.bottom
-        } else {
-            rec.bottom
-        };
-
-        max_left <= min_right && max_top <= min_bottom
+        std_max(self.left, rec.left) <= std_min(self.right, rec.right)
+            && std_max(self.top, rec.top) <= std_min(self.bottom, rec.bottom)
     }
 
     /// Check if rectangle is valid (not using max sentinel values)
@@ -450,6 +482,15 @@ where
     }
 }
 
+impl Rect<i64> {
+    /// Scale in place; each side is multiplied in double and truncated
+    /// Port from clipper.core.h Rect::Scale; named apart from the float rectangles'
+    /// `scale`, which Rust does not let an integer rectangle share
+    pub fn scale_by(&mut self, scale: f64) {
+        *self = scale_rect(self, scale);
+    }
+}
+
 // Implement PartialEq for Rect to match C++ operator==
 // Direct port from clipper.core.h line 378
 impl<T> PartialEq for Rect<T>
@@ -471,26 +512,10 @@ where
     T: Num + Copy + PartialOrd,
 {
     fn add_assign(&mut self, other: Self) {
-        self.left = if self.left < other.left {
-            self.left
-        } else {
-            other.left
-        };
-        self.top = if self.top < other.top {
-            self.top
-        } else {
-            other.top
-        };
-        self.right = if self.right > other.right {
-            self.right
-        } else {
-            other.right
-        };
-        self.bottom = if self.bottom > other.bottom {
-            self.bottom
-        } else {
-            other.bottom
-        };
+        self.left = std_min(self.left, other.left);
+        self.top = std_min(self.top, other.top);
+        self.right = std_max(self.right, other.right);
+        self.bottom = std_max(self.bottom, other.bottom);
     }
 }
 
@@ -542,6 +567,23 @@ pub const INVALID_POINTD: PointD = PointD {
     z: 0,
 };
 
+/// An inverted rectangle, which `is_valid` rejects and any union replaces
+/// Direct port from clipper.core.h InvalidRect64
+pub const INVALID_RECT64: Rect64 = Rect64 {
+    left: i64::MAX,
+    top: i64::MAX,
+    right: i64::MIN,
+    bottom: i64::MIN,
+};
+
+/// Direct port from clipper.core.h InvalidRectD
+pub const INVALID_RECTD: RectD = RectD {
+    left: f64::MAX,
+    top: f64::MAX,
+    right: f64::MIN,
+    bottom: f64::MIN,
+};
+
 /// Lossy Point64 -> PointD conversion (z preserved under `using_z`)
 /// Direct port from clipper.core.h Point conversion constructor
 impl From<&Point64> for PointD {
@@ -584,20 +626,112 @@ where
     }
 }
 
-/// Helper trait for converting to f64 - matching C++ static_cast<double> behavior
+/// Helper trait for converting to f64 - matching C++ `static_cast<double>` behavior
 pub trait ToF64 {
     fn to_f64(self) -> f64;
+
+    /// The exact value of an integer type, `None` for any other. [`transform_path`]
+    /// and [`scale_rect`] treat a type as C++ treats an integral one when this is
+    /// `Some`
+    #[inline]
+    fn integer_value(self) -> Option<i64>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
+    /// `static_cast<double>(self - other)`: integers subtract before converting
+    #[inline]
+    fn sub_to_f64(self, other: Self) -> f64
+    where
+        Self: Sized,
+    {
+        self.to_f64() - other.to_f64()
+    }
+
+    /// `static_cast<double>(self + other)`: integers add before converting
+    #[inline]
+    fn add_to_f64(self, other: Self) -> f64
+    where
+        Self: Sized,
+    {
+        self.to_f64() + other.to_f64()
+    }
+
+    /// `self + other`, saturating for integers
+    /// No C++ counterpart: C++ uses `+`, whose overflow is undefined
+    #[inline]
+    fn add_saturating(self, other: Self) -> Self
+    where
+        Self: Sized + std::ops::Add<Output = Self>,
+    {
+        self + other
+    }
+
+    /// `static_cast<double>(self * other)`: integers multiply before converting
+    #[inline]
+    fn mul_to_f64(self, other: Self) -> f64
+    where
+        Self: Sized,
+    {
+        self.to_f64() * other.to_f64()
+    }
 }
 
 impl ToF64 for i64 {
     fn to_f64(self) -> f64 {
         self as f64
     }
+    #[inline]
+    fn integer_value(self) -> Option<i64> {
+        Some(self)
+    }
+    // wrapping: what C++ does in practice on out-of-range coordinates
+    #[inline]
+    fn sub_to_f64(self, other: Self) -> f64 {
+        self.wrapping_sub(other) as f64
+    }
+    #[inline]
+    fn add_to_f64(self, other: Self) -> f64 {
+        self.wrapping_add(other) as f64
+    }
+    // exact: the same as C++ wherever its integer product is defined
+    #[inline]
+    fn mul_to_f64(self, other: Self) -> f64 {
+        (self as i128 * other as i128) as f64
+    }
+    #[inline]
+    fn add_saturating(self, other: Self) -> Self {
+        i64::saturating_add(self, other)
+    }
 }
 
 impl ToF64 for i32 {
     fn to_f64(self) -> f64 {
         self as f64
+    }
+    #[inline]
+    fn integer_value(self) -> Option<i64> {
+        Some(i64::from(self))
+    }
+    // wrapping: what C++ does in practice on out-of-range coordinates
+    #[inline]
+    fn sub_to_f64(self, other: Self) -> f64 {
+        self.wrapping_sub(other) as f64
+    }
+    #[inline]
+    fn add_to_f64(self, other: Self) -> f64 {
+        self.wrapping_add(other) as f64
+    }
+    // exact: the same as C++ wherever its integer product is defined
+    #[inline]
+    fn mul_to_f64(self, other: Self) -> f64 {
+        (self as i64 * other as i64) as f64
+    }
+    #[inline]
+    fn add_saturating(self, other: Self) -> Self {
+        i32::saturating_add(self, other)
     }
 }
 
@@ -611,6 +745,18 @@ impl ToF64 for f32 {
     fn to_f64(self) -> f64 {
         self as f64
     }
+    #[inline]
+    fn sub_to_f64(self, other: Self) -> f64 {
+        (self - other) as f64
+    }
+    #[inline]
+    fn add_to_f64(self, other: Self) -> f64 {
+        (self + other) as f64
+    }
+    #[inline]
+    fn mul_to_f64(self, other: Self) -> f64 {
+        (self * other) as f64
+    }
 }
 
 /// Calculate cross product of two vectors formed by three points  
@@ -620,14 +766,8 @@ pub fn cross_product_three_points<T>(pt1: Point<T>, pt2: Point<T>, pt3: Point<T>
 where
     T: Copy + ToF64,
 {
-    let pt1_x = pt1.x.to_f64();
-    let pt1_y = pt1.y.to_f64();
-    let pt2_x = pt2.x.to_f64();
-    let pt2_y = pt2.y.to_f64();
-    let pt3_x = pt3.x.to_f64();
-    let pt3_y = pt3.y.to_f64();
-
-    (pt2_x - pt1_x) * (pt3_y - pt2_y) - (pt2_y - pt1_y) * (pt3_x - pt2_x)
+    pt2.x.sub_to_f64(pt1.x) * pt3.y.sub_to_f64(pt2.y)
+        - pt2.y.sub_to_f64(pt1.y) * pt3.x.sub_to_f64(pt2.x)
 }
 
 /// Calculate cross product of two vectors
@@ -637,12 +777,7 @@ pub fn cross_product_two_vectors<T>(vec1: Point<T>, vec2: Point<T>) -> f64
 where
     T: Copy + ToF64,
 {
-    let vec1_x = vec1.x.to_f64();
-    let vec1_y = vec1.y.to_f64();
-    let vec2_x = vec2.x.to_f64();
-    let vec2_y = vec2.y.to_f64();
-
-    vec1_y * vec2_x - vec2_y * vec1_x
+    vec1.y.mul_to_f64(vec2.x) - vec2.y.mul_to_f64(vec1.x)
 }
 
 /// Calculate dot product of two vectors formed by three points
@@ -652,14 +787,8 @@ pub fn dot_product_three_points<T>(pt1: Point<T>, pt2: Point<T>, pt3: Point<T>) 
 where
     T: Copy + ToF64,
 {
-    let pt1_x = pt1.x.to_f64();
-    let pt1_y = pt1.y.to_f64();
-    let pt2_x = pt2.x.to_f64();
-    let pt2_y = pt2.y.to_f64();
-    let pt3_x = pt3.x.to_f64();
-    let pt3_y = pt3.y.to_f64();
-
-    (pt2_x - pt1_x) * (pt3_x - pt2_x) + (pt2_y - pt1_y) * (pt3_y - pt2_y)
+    pt2.x.sub_to_f64(pt1.x) * pt3.x.sub_to_f64(pt2.x)
+        + pt2.y.sub_to_f64(pt1.y) * pt3.y.sub_to_f64(pt2.y)
 }
 
 /// Calculate dot product of two vectors
@@ -669,12 +798,7 @@ pub fn dot_product_two_vectors<T>(vec1: Point<T>, vec2: Point<T>) -> f64
 where
     T: Copy + ToF64,
 {
-    let vec1_x = vec1.x.to_f64();
-    let vec1_y = vec1.y.to_f64();
-    let vec2_x = vec2.x.to_f64();
-    let vec2_y = vec2.y.to_f64();
-
-    vec1_x * vec2_x + vec1_y * vec2_y
+    vec1.x.mul_to_f64(vec2.x) + vec1.y.mul_to_f64(vec2.y)
 }
 
 /// Helper for returning -1, 0, or 1 based on sign
@@ -718,36 +842,38 @@ pub fn multiply_u64(a: u64, b: u64) -> UInt128Struct {
     }
 }
 
+/// The signed 128-bit product a * b, split so that (hi, lo) pairs order like
+/// the products
+/// Direct port from clipper.core.h Int128Parts
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Int128Parts {
+    pub hi: i64,
+    pub lo: u64,
+}
+
+/// Multiply two signed 64-bit integers to get the 128-bit result
+/// Port from clipper.core.h MultiplyInt64; unlike C++, it always uses i128
+#[inline]
+pub fn multiply_i64(a: i64, b: i64) -> Int128Parts {
+    let p = a as i128 * b as i128;
+    Int128Parts {
+        hi: (p >> 64) as i64,
+        lo: p as u64,
+    }
+}
+
+/// Returns 1, 0 or -1 as a * b is greater than, equal to or less than c * d
+/// Port from clipper.core.h CompareProducts; unlike C++, it always uses i128
+#[inline]
+pub fn compare_products(a: i64, b: i64, c: i64, d: i64) -> i32 {
+    (a as i128 * b as i128).cmp(&(c as i128 * d as i128)) as i32
+}
+
 /// Check if products a*b and c*d are equal using exact 128-bit arithmetic
-/// Direct port from clipper.core.h line 703
+/// Direct port from clipper.core.h ProductsAreEqual
 #[inline]
 pub fn products_are_equal(a: i64, b: i64, c: i64, d: i64) -> bool {
-    // For 128-bit capable systems, use i128 for simplicity
-    #[cfg(target_pointer_width = "64")]
-    {
-        let ab = a as i128 * b as i128;
-        let cd = c as i128 * d as i128;
-        ab == cd
-    }
-
-    // For other systems or if we want exact C++ behavior, use the manual implementation
-    #[cfg(not(target_pointer_width = "64"))]
-    {
-        // Convert to unsigned for overflow calculations
-        let abs_a = a.unsigned_abs();
-        let abs_b = b.unsigned_abs();
-        let abs_c = c.unsigned_abs();
-        let abs_d = d.unsigned_abs();
-
-        let ab = multiply_u64(abs_a, abs_b);
-        let cd = multiply_u64(abs_c, abs_d);
-
-        // Calculate signs - important to differentiate 0 values
-        let sign_ab = tri_sign(a) * tri_sign(b);
-        let sign_cd = tri_sign(c) * tri_sign(d);
-
-        ab == cd && sign_ab == sign_cd
-    }
+    compare_products(a, b, c, d) == 0
 }
 
 /// Strip duplicate consecutive points from a path
@@ -873,75 +999,126 @@ where
     Rect::new(xmin, ymin, xmax, ymax)
 }
 
-/// Calculate the bounding rectangle of a path with type conversion
-/// Direct port from clipper.core.h line 467
+/// Calculate the bounding rectangle of a path, in another coordinate type, e.g.
+/// `Rect64` from a `PathD` (truncating) or `RectD` from a `Path64`. As in C++, each
+/// coordinate is compared with the bound in their common type and converted only when
+/// it replaces it. NaN coordinates are ignored. A value that does not fit an `i64`
+/// output saturates (undefined in C++).
+///
+/// The pairs are those of [`BoundsSource`]. C++ instantiates `GetBounds<T, T2>` for
+/// any pair, under promotion rules that differ per pair; convert any other source
+/// first, and use [`get_bounds_path`] for a rectangle of the path's own type
+///
+/// ```
+/// use clipper2_rust::*;
+/// let r: Rect64 = get_bounds_path_convert(&vec![PointD::new(1.9, -1.9)]);
+/// assert_eq!((r.left, r.top, r.right, r.bottom), (1, -1, 1, -1));
+/// ```
+///
+/// ```compile_fail,E0277
+/// use clipper2_rust::*;
+/// let r: Rect<i32> = get_bounds_path_convert(&vec![Point::new(1u32, 2u32)]);
+/// ```
+///
+/// ```compile_fail,E0277
+/// use clipper2_rust::*;
+/// let r: Rect<f32> = get_bounds_path_convert(&vec![PointD::new(-1e-50, 1e-50)]);
+/// ```
+/// Direct port from clipper.core.h GetBounds<T, T2>(Path)
 #[inline]
 pub fn get_bounds_path_convert<T, T2>(path: &Path<T2>) -> Rect<T>
 where
     T: Copy + PartialOrd + num_traits::Bounded + num_traits::Num,
-    T2: Copy + Into<T>,
+    T2: BoundsSource<T>,
 {
-    let mut xmin = T::max_value();
-    let mut ymin = T::max_value();
-    let mut xmax = T::min_value();
-    let mut ymax = T::min_value();
-
-    for p in path {
-        let x: T = p.x.into();
-        let y: T = p.y.into();
-        if x < xmin {
-            xmin = x;
-        }
-        if x > xmax {
-            xmax = x;
-        }
-        if y < ymin {
-            ymin = y;
-        }
-        if y > ymax {
-            ymax = y;
-        }
-    }
-
-    Rect::new(xmin, ymin, xmax, ymax)
+    bounds_converted(path.iter())
 }
 
-/// Calculate the bounding rectangle of multiple paths with type conversion
-/// Direct port from clipper.core.h line 484
+/// Calculate the bounding rectangle of multiple paths, in another coordinate type
+/// (see [`get_bounds_path_convert`])
+/// Direct port from clipper.core.h GetBounds<T, T2>(Paths)
 #[inline]
 pub fn get_bounds_paths_convert<T, T2>(paths: &Paths<T2>) -> Rect<T>
 where
     T: Copy + PartialOrd + num_traits::Bounded + num_traits::Num,
-    T2: Copy + Into<T>,
+    T2: BoundsSource<T>,
 {
-    let mut xmin = T::max_value();
-    let mut ymin = T::max_value();
-    let mut xmax = T::min_value();
-    let mut ymax = T::min_value();
-
-    for path in paths {
-        for p in path {
-            let x: T = p.x.into();
-            let y: T = p.y.into();
-            if x < xmin {
-                xmin = x;
-            }
-            if x > xmax {
-                xmax = x;
-            }
-            if y < ymin {
-                ymin = y;
-            }
-            if y > ymax {
-                ymax = y;
-            }
-        }
-    }
-
-    Rect::new(xmin, ymin, xmax, ymax)
+    bounds_converted(paths.iter().flatten())
 }
 
-/// Square a value (matches C++ template<typename T> inline double Sqr(T val))
+/// A source coordinate type from which the converting bounds functions give a
+/// rectangle of `T`: `i64`, `i32` and `f64` for `i64` bounds; `i64`, `i32`, `f64`
+/// and `f32` for `f64` bounds. Sealed
+pub trait BoundsSource<T>: bounds_pair::BoundsPair<T> {}
+
+mod bounds_pair {
+    /// C++ `v < bound`, `v > bound` and `static_cast<T>(v)`
+    pub trait BoundsPair<T>: Copy {
+        fn below(self, bound: T) -> bool;
+        fn above(self, bound: T) -> bool;
+        fn convert(self) -> T;
+    }
+}
+
+/// `$common` is the type C++'s usual arithmetic conversions compare the pair in
+macro_rules! bounds_source {
+    ($bound:ty, $source:ty, $common:ty) => {
+        impl bounds_pair::BoundsPair<$bound> for $source {
+            #[inline]
+            fn below(self, bound: $bound) -> bool {
+                (self as $common) < (bound as $common)
+            }
+            #[inline]
+            fn above(self, bound: $bound) -> bool {
+                (self as $common) > (bound as $common)
+            }
+            #[inline]
+            fn convert(self) -> $bound {
+                self as $bound
+            }
+        }
+        impl BoundsSource<$bound> for $source {}
+    };
+}
+
+bounds_source!(i64, i64, i64);
+bounds_source!(i64, i32, i64);
+bounds_source!(i64, f64, f64);
+bounds_source!(f64, i64, f64);
+bounds_source!(f64, i32, f64);
+bounds_source!(f64, f64, f64);
+bounds_source!(f64, f32, f64);
+
+/// The shared loop of C++ GetBounds<T, T2>
+fn bounds_converted<'a, T, T2>(points: impl Iterator<Item = &'a Point<T2>>) -> Rect<T>
+where
+    T: Copy + PartialOrd + num_traits::Bounded + num_traits::Num,
+    T2: BoundsSource<T> + 'a,
+{
+    let mut rec = Rect::new(
+        T::max_value(),
+        T::max_value(),
+        T::min_value(),
+        T::min_value(),
+    );
+    for p in points {
+        if p.x.below(rec.left) {
+            rec.left = p.x.convert();
+        }
+        if p.x.above(rec.right) {
+            rec.right = p.x.convert();
+        }
+        if p.y.below(rec.top) {
+            rec.top = p.y.convert();
+        }
+        if p.y.above(rec.bottom) {
+            rec.bottom = p.y.convert();
+        }
+    }
+    rec
+}
+
+/// Square a value (matches C++ `template<typename T> inline double Sqr(T val)`)
 /// Direct port from clipper.core.h line 611
 #[inline]
 pub fn sqr<T>(val: T) -> f64
@@ -959,11 +1136,11 @@ pub fn distance_sqr<T>(pt1: Point<T>, pt2: Point<T>) -> f64
 where
     T: Copy + ToF64,
 {
-    sqr(pt1.x.to_f64() - pt2.x.to_f64()) + sqr(pt1.y.to_f64() - pt2.y.to_f64())
+    sqr(pt1.x.sub_to_f64(pt2.x)) + sqr(pt1.y.sub_to_f64(pt2.y))
 }
 
 /// Calculate squared perpendicular distance from point to line
-/// Direct port from clipper.core.h line 840
+/// Same as [`perpendic_dist_from_line_sqrd`], the port of clipper.core.h PerpendicDistFromLineSqrd
 #[inline]
 pub fn perpendicular_distance_from_line_sqr<T>(
     pt: Point<T>,
@@ -973,16 +1150,7 @@ pub fn perpendicular_distance_from_line_sqr<T>(
 where
     T: Copy + ToF64,
 {
-    let a = pt.x.to_f64() - line1.x.to_f64();
-    let b = pt.y.to_f64() - line1.y.to_f64();
-    let c = line2.x.to_f64() - line1.x.to_f64();
-    let d = line2.y.to_f64() - line1.y.to_f64();
-
-    if c == 0.0 && d == 0.0 {
-        return 0.0;
-    }
-
-    sqr(a * d - c * b) / (c * c + d * d)
+    perpendic_dist_from_line_sqrd(pt, line1, line2)
 }
 
 /// Calculate area of a polygon path using the shoelace formula
@@ -996,20 +1164,20 @@ where
     if cnt < 3 {
         return 0.0;
     }
-
-    // Use the standard shoelace formula for now - matches what C++ should produce
-    let mut area = 0.0;
-    for i in 0..cnt {
-        let j = (i + 1) % cnt;
-        let xi = path[i].x.to_f64();
-        let yi = path[i].y.to_f64();
-        let xj = path[j].x.to_f64();
-        let yj = path[j].y.to_f64();
-
-        area += xi * yj - xj * yi;
+    // vertices are taken in pairs, starting with the closing edge; the order of
+    // the terms matters to the floating-point sum
+    let term = |a: Point<T>, b: Point<T>| a.y.add_to_f64(b.y) * a.x.sub_to_f64(b.x);
+    let mut result = 0.0;
+    let mut prev = path[cnt - 1];
+    for pair in path.chunks_exact(2) {
+        result += term(prev, pair[0]);
+        result += term(pair[0], pair[1]);
+        prev = pair[1];
     }
-
-    area * 0.5
+    if cnt & 1 != 0 {
+        result += term(prev, path[cnt - 1]);
+    }
+    result * 0.5
 }
 
 /// Calculate total area of multiple polygon paths
@@ -1085,37 +1253,116 @@ pub enum PointInPolygonResult {
     IsOutside,
 }
 
-/// Calculate exact intersection point between two line segments for Point64
-/// Direct port from clipper.core.h line 902 - simplified version for i64 coordinates
+/// Calculate the intersection of two segments' lines, constrained to seg1, for Point64
+/// Port from clipper.core.h GetLineIntersectPt; unlike C++, only for i64 coordinates
+/// and without the CLIPPER2_HI_PRECISION variant
+///
+/// `true` means that the determinant computed in f64 is non-zero. This is not an exact
+/// parallelism test: parallel lines can return `true`, and lines that are not parallel,
+/// with a tiny determinant, can compute zero and return `false`. On `false`, `ip` is left
+/// untouched, including its `z`.
+///
+/// The line parameter is clamped to seg1, but `ip` need not lie on seg2, even when nothing
+/// was clamped. A clamped result is an exact copy of an end of seg1, including its `z`
+/// under `using_z`. An interior crossing is computed in f64, then rounded. When both
+/// segments are at least 8 long, it may snap to an end of either one that is no more than
+/// a unit away from the rounded crossing in each coordinate and that an f64 test finds
+/// within half a unit of the other's line. Rounding in that test can accept an end that is
+/// slightly farther: seg1 from (-256, 0) to (1, 0) and seg2 from (2^60, 2^60) to
+/// (-1024, -1024) cross at (0, 0), yet give (1, 0), about 0.71 from seg2's line. Under
+/// `using_z` its `z` is 0, snapped or not.
+/// Beyond 2^53 the f64 evaluation alone can move an interior crossing off seg1: by 1 for
+/// a vertical seg1 at x = 2^53 + 1 crossing a horizontal seg2, and by 128 at
+/// x = 2^60 + 128. Use a segment intersection predicate to test whether the segments meet.
+///
+/// Unlike C++, which takes the endpoints by reference, the four endpoints are values,
+/// snapshotted at the call. A C++ call that passes an endpoint as the output, such as
+/// `GetLineIntersectPt(a, b, c, d, a)`, lets the rounded crossing overwrite that end
+/// before the snap reads it and can return a different point, so to compare results,
+/// code ported from such a call needs a separate output in C++. Clipping never aliases.
 #[inline]
-pub fn get_segment_intersect_pt(
-    ln1a: Point64,
-    ln1b: Point64,
-    ln2a: Point64,
-    ln2b: Point64,
+pub fn get_line_intersect_pt(
+    seg1a: Point64,
+    seg1b: Point64,
+    seg2a: Point64,
+    seg2b: Point64,
     ip: &mut Point64,
 ) -> bool {
+    // integer segments are evaluated from their bottom end, as the sweep does,
+    // so that a shared edge rounds to the same point whichever way round it is
+    // given
+    let from_bottom = |a: Point64, b: Point64| {
+        if b.y > a.y || (b.y == a.y && b.x < a.x) {
+            (b, a)
+        } else {
+            (a, b)
+        }
+    };
+    let (ln1a, ln1b) = from_bottom(seg1a, seg1b);
+    let (ln2a, ln2b) = from_bottom(seg2a, seg2b);
+
     // https://en.wikipedia.org/wiki/Line%E2%80%93line_intersection
-    let dx1 = ln1b.x as f64 - ln1a.x as f64;
-    let dy1 = ln1b.y as f64 - ln1a.y as f64;
-    let dx2 = ln2b.x as f64 - ln2a.x as f64;
-    let dy2 = ln2b.y as f64 - ln2a.y as f64;
+    let dx1 = ln1b.x.sub_to_f64(ln1a.x);
+    let dy1 = ln1b.y.sub_to_f64(ln1a.y);
+    let dx2 = ln2b.x.sub_to_f64(ln2a.x);
+    let dy2 = ln2b.y.sub_to_f64(ln2a.y);
 
     let det = dy1 * dx2 - dy2 * dx1;
     if det == 0.0 {
         return false;
     }
 
-    let t = ((ln1a.x as f64 - ln2a.x as f64) * dy2 - (ln1a.y as f64 - ln2a.y as f64) * dx2) / det;
+    let t = (ln1a.x.sub_to_f64(ln2a.x) * dy2 - ln1a.y.sub_to_f64(ln2a.y) * dx2) / det;
 
     if t <= 0.0 {
         *ip = ln1a;
     } else if t >= 1.0 {
         *ip = ln1b;
     } else {
-        // C++ uses static_cast<T> which truncates toward zero, not rounds
-        ip.x = (ln1a.x as f64 + t * dx1) as i64;
-        ip.y = (ln1a.y as f64 + t * dy1) as i64;
+        // rounding rather than truncating toward zero keeps 'ip' within half a
+        // unit, and rounding the absolute value resolves an exact tie the same
+        // way for any segment
+        ip.x = round_to_int64(ln1a.x as f64 + t * dx1);
+        ip.y = round_to_int64(ln1a.y as f64 + t * dy1);
+
+        // an end of one segment within half a unit of the other's line is the
+        // crossing as nearly as rounding can place it, so a crossing rounded
+        // beside it takes that end rather than leave near coincident edges a
+        // vertex a unit away. A unit's move can reshape what short segments
+        // bound, so they keep the rounded crossing
+        let len1 = (dx1 * dx1 + dy1 * dy1).sqrt();
+        let len2 = (dx2 * dx2 + dy2 * dy2).sqrt();
+        const MIN_SNAP_LEN: f64 = 8.0;
+
+        if len1 >= MIN_SNAP_LEN && len2 >= MIN_SNAP_LEN {
+            let on_line = |pt: Point64, org: Point64, dx: f64, dy: f64, len: f64| {
+                (dx * pt.y.sub_to_f64(org.y) - dy * pt.x.sub_to_f64(org.x)).abs() <= 0.5 * len
+            };
+            let ends = [ln1a, ln1b, ln2a, ln2b];
+            let on_other = [
+                on_line(ln1a, ln2a, dx2, dy2, len2),
+                on_line(ln1b, ln2a, dx2, dy2, len2),
+                on_line(ln2a, ln1a, dx1, dy1, len1),
+                on_line(ln2b, ln1a, dx1, dy1, len1),
+            ];
+            let mut nearest = None;
+            let mut nearest_dist = 3; // more than the largest distance a snap may cover
+
+            for (end, on_other) in ends.into_iter().zip(on_other) {
+                let ex = end.x.wrapping_sub(ip.x).unsigned_abs();
+                let ey = end.y.wrapping_sub(ip.y).unsigned_abs();
+
+                if on_other && ex <= 1 && ey <= 1 && ex + ey < nearest_dist {
+                    nearest = Some(end);
+                    nearest_dist = ex + ey;
+                }
+            }
+
+            if let Some(end) = nearest {
+                ip.x = end.x;
+                ip.y = end.y;
+            }
+        }
         #[cfg(feature = "using_z")]
         {
             ip.z = 0;
@@ -1125,10 +1372,24 @@ pub fn get_segment_intersect_pt(
     true
 }
 
-/// Calculate intersection point between two line segments for PointD (floating-point)
-/// Direct port from clipper.core.h line 952 (floating-point specialization)
+/// Calculate the intersection of two segments' lines, constrained to seg1, for PointD
+/// Direct port from clipper.core.h GetLineIntersectPt (floating-point instantiation)
+///
+/// `false` means that the determinant computed in f64 compares equal to zero. This is not
+/// an exact parallelism test: parallel lines can return `true`, and lines that are not
+/// parallel, with a tiny determinant, can compute zero and return `false`. On `false`,
+/// `ip` is left untouched, including its `z`. If intermediates overflow, the determinant
+/// can be NaN, giving `true` with NaN coordinates even for finite segments that cross:
+/// with h = 1e200, (0, 0)-(2h, 2h) and (0, h)-(2h, 1.5h) do. The description below
+/// assumes finite intermediates.
+///
+/// The line parameter is clamped to the first segment, but `ip` need not lie on the
+/// second, even when nothing was clamped. A clamped result is an exact copy of an end of
+/// the first segment, including its `z` under `using_z`. An interior crossing is computed
+/// in f64, so it is on the first segment only as nearly as that precision allows; under
+/// `using_z` its `z` is 0.
 #[inline]
-pub fn get_segment_intersect_pt_d(
+pub fn get_line_intersect_pt_d(
     ln1a: PointD,
     ln1b: PointD,
     ln2a: PointD,
@@ -1161,6 +1422,34 @@ pub fn get_segment_intersect_pt_d(
         }
     }
     true
+}
+
+/// Port from clipper.core.h GetSegmentIntersectPt, the name before C++ 879e2e8; unlike
+/// C++, which dropped it, kept as an alias of [`get_line_intersect_pt`]
+#[deprecated(note = "renamed to get_line_intersect_pt as in C++ Clipper2")]
+#[inline]
+pub fn get_segment_intersect_pt(
+    seg1a: Point64,
+    seg1b: Point64,
+    seg2a: Point64,
+    seg2b: Point64,
+    ip: &mut Point64,
+) -> bool {
+    get_line_intersect_pt(seg1a, seg1b, seg2a, seg2b, ip)
+}
+
+/// Port from clipper.core.h GetSegmentIntersectPt, the name before C++ 879e2e8; unlike
+/// C++, which dropped it, kept as an alias of [`get_line_intersect_pt_d`]
+#[deprecated(note = "renamed to get_line_intersect_pt_d as in C++ Clipper2")]
+#[inline]
+pub fn get_segment_intersect_pt_d(
+    ln1a: PointD,
+    ln1b: PointD,
+    ln2a: PointD,
+    ln2b: PointD,
+    ip: &mut PointD,
+) -> bool {
+    get_line_intersect_pt_d(ln1a, ln1b, ln2a, ln2b, ip)
 }
 
 /// Test if three points are collinear (lie on the same straight line)
@@ -1309,10 +1598,18 @@ pub fn point_in_polygon(pt: Point64, polygon: &Path64) -> PointInPolygonResult {
 pub use get_bounds_path as get_bounds;
 
 /// Trait for converting from f64 with appropriate rounding behavior
-/// Matches C++ Point<T> constructor semantics: rounds for integral types, casts for float
+/// Matches C++ `Point<T>` constructor semantics: rounds for integral types, casts for float
 pub trait FromF64: Copy {
     fn from_f64(val: f64) -> Self;
     fn is_integral() -> bool;
+
+    /// `static_cast<T>` of an integer. This provided default converts through f64, so it
+    /// is exact only up to a magnitude of 2^53; an integral implementation that needs
+    /// exact i64 conversion must override it, as the built-in `i64` implementation does
+    #[inline]
+    fn from_int64(val: i64) -> Self {
+        Self::from_f64(val as f64)
+    }
 }
 
 impl FromF64 for i64 {
@@ -1323,6 +1620,10 @@ impl FromF64 for i64 {
     #[inline]
     fn is_integral() -> bool {
         true
+    }
+    #[inline]
+    fn from_int64(val: i64) -> Self {
+        val
     }
 }
 
@@ -1337,19 +1638,33 @@ impl FromF64 for f64 {
     }
 }
 
-/// Scale a rectangle with type conversion
-/// Direct port from clipper.core.h line 405
+/// Scale a rectangle with type conversion. Each side is multiplied in double; an
+/// integer output truncates it for an integer source and rounds it half away from
+/// zero for a floating-point source.
+///
+/// "Integer" holds for the built-in types. A custom source counts as one only if it
+/// overrides [`ToF64::integer_value`], and a custom output only if its
+/// [`FromF64::is_integral`] is true; otherwise nothing is truncated
+/// Direct port from clipper.core.h ScaleRect
 #[inline]
 pub fn scale_rect<T1, T2>(rect: &Rect<T2>, scale: f64) -> Rect<T1>
 where
     T1: Num + Copy + PartialOrd + FromF64,
     T2: Copy + ToF64,
 {
+    let side = |v: T2| {
+        let scaled = v.to_f64() * scale;
+        if T1::is_integral() && v.integer_value().is_some() {
+            T1::from_f64(scaled.trunc())
+        } else {
+            T1::from_f64(scaled)
+        }
+    };
     Rect {
-        left: T1::from_f64(rect.left.to_f64() * scale),
-        top: T1::from_f64(rect.top.to_f64() * scale),
-        right: T1::from_f64(rect.right.to_f64() * scale),
-        bottom: T1::from_f64(rect.bottom.to_f64() * scale),
+        left: side(rect.left),
+        top: side(rect.top),
+        right: side(rect.right),
+        bottom: side(rect.bottom),
     }
 }
 
@@ -1404,7 +1719,10 @@ where
 }
 
 /// Scale multiple paths with type conversion and separate x/y scales
-/// Includes range checking for integral output types
+/// Includes range checking for integral output types. Floating-point input converted to an
+/// integral output type must be finite: a NaN passes the range check, and while C++
+/// converts it differently per platform, here it becomes 0. A floating-point output keeps
+/// the NaN
 /// Direct port from clipper.core.h line 557
 #[inline]
 pub fn scale_paths<T1, T2>(
@@ -1470,19 +1788,28 @@ where
     scale_paths(paths, scale, scale, error_code)
 }
 
-/// Transform a path between types (no scaling, just type conversion)
-/// Direct port from clipper.core.h line 591
+/// Transform a path between types (no scaling, just type conversion). Integer to
+/// integer is exact; floating point to integer rounds half away from zero.
+///
+/// Exactness holds for the built-in types. A custom coordinate type must override
+/// [`ToF64::integer_value`] as a source and [`FromF64::from_int64`] as a target;
+/// without them the value passes through `f64` and is exact only up to 2^53
+/// Direct port from clipper.core.h TransformPath
 #[inline]
 pub fn transform_path<T1, T2>(path: &Path<T2>) -> Path<T1>
 where
     T1: Num + Copy + FromF64,
     T2: Copy + ToF64,
 {
+    let convert = |v: T2| match v.integer_value() {
+        Some(i) => T1::from_int64(i),
+        None => T1::from_f64(v.to_f64()),
+    };
     let mut result = Vec::with_capacity(path.len());
     for pt in path {
         result.push(Point {
-            x: T1::from_f64(pt.x.to_f64()),
-            y: T1::from_f64(pt.y.to_f64()),
+            x: convert(pt.x),
+            y: convert(pt.y),
             #[cfg(feature = "using_z")]
             z: pt.z,
         });
@@ -1512,7 +1839,7 @@ pub fn near_equal<T>(p1: &Point<T>, p2: &Point<T>, max_dist_sqrd: f64) -> bool
 where
     T: Copy + ToF64,
 {
-    sqr(p1.x.to_f64() - p2.x.to_f64()) + sqr(p1.y.to_f64() - p2.y.to_f64()) < max_dist_sqrd
+    sqr(p1.x.sub_to_f64(p2.x)) + sqr(p1.y.sub_to_f64(p2.y)) < max_dist_sqrd
 }
 
 /// Strip near-equal consecutive points from a path
@@ -1597,17 +1924,59 @@ where
     }
 }
 
-/// Banker's rounding (round half to even), matching C++ nearbyint() behavior
-/// for finite input.
-/// Non-finite input gives NaN (C++ nearbyint would return infinity unchanged):
-/// `top_x` casts the result to `i64`, where NaN becomes 0 but +infinity becomes
-/// `i64::MAX` and -infinity `i64::MIN`, either of which would overflow there.
+/// Round half to even, as C++ std::nearbyint does under the default rounding
+/// mode: infinities are returned unchanged and NaN stays NaN.
 #[inline]
 pub fn nearbyint_f64(x: f64) -> f64 {
-    if x.is_finite() {
-        x.round_ties_even()
+    x.round_ties_even()
+}
+
+/// Round to the nearest integer, ties to even. For NaN, and a value that rounds outside
+/// the i64 range, the result depends on the target:
+/// - `i64::MIN` on x86-64 (the "integer indefinite" value of CVTSD2SI), on 32-bit x86
+///   (the same value from x87 FISTP) and on wasm32 built without `nontrapping-fptoint`,
+///   as C++ binaries built with Clang for each of these give;
+/// - saturating, with NaN giving 0, on arm64 and on wasm32 with that feature, as Clang's
+///   binaries give; arm64ec and MSVC's arm64 path convert with the same arm64
+///   instructions (their binaries have not been run);
+/// - on every other target the C++ cast has no defined result, and Rust saturates by
+///   choice.
+///
+/// MSVC's 32-bit x86 conversion helper has not been run either.
+///
+/// Rust 1.77 (the minimum supported) and 1.78 do not report `nontrapping-fptoint` to
+/// `cfg`, so a wasm32 build on them that enables the feature explicitly must also say so
+/// to `cfg`, or it gets the `i64::MIN` result:
+/// `RUSTFLAGS='-Ctarget-feature=+nontrapping-fptoint --cfg target_feature="nontrapping-fptoint"'`.
+/// Rust 1.79 and later need only the `-Ctarget-feature` flag.
+///
+/// Port from clipper.core.h RoundToInt64; unlike C++, which honours the current
+/// floating-point rounding mode, this requires the default floating-point
+/// environment (round-to-nearest, ties-to-even; exceptions disabled) on every
+/// entry and re-entry into Rust code, including returns from native callbacks,
+/// on every target. On hard-float targets, calling into Rust with another mode
+/// active (e.g. `FE_DOWNWARD` set by a native host) violates Rust's runtime
+/// assumptions and is undefined behaviour per the
+/// [Rust Reference](https://doc.rust-lang.org/nightly/reference/behavior-considered-undefined.html#r-undefined.runtime),
+/// not merely unspecified rounding. Native hosts must restore `FE_TONEAREST`
+/// first, and one that enabled floating-point exceptions must disable them again.
+#[inline]
+pub fn round_to_int64(val: f64) -> i64 {
+    let rounded = val.round_ties_even();
+    let indefinite = cfg!(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        all(
+            target_arch = "wasm32",
+            not(target_feature = "nontrapping-fptoint")
+        )
+    ));
+    // NaN fails the comparison, and -2^63 is i64::MIN anyway
+    if !indefinite || rounded.abs() < 9_223_372_036_854_775_808.0 {
+        // a float cast saturates and takes NaN to 0
+        rounded as i64
     } else {
-        f64::NAN
+        i64::MIN
     }
 }
 
@@ -1628,11 +1997,13 @@ where
 }
 
 /// Get the sign of the cross product of vectors (pt1->pt2) and (pt2->pt3)
-/// Uses high-precision 128-bit arithmetic for exact results with i64 coordinates
-/// Direct port from clipper.core.h line 753
+/// Port from clipper.core.h CrossProductSign; unlike C++, the differences are
+/// formed in i128, so a difference may exceed the i64 range. The sign is exact
+/// when both products of differences fit i128; full-range i64 coordinates can
+/// produce products that do not
 #[inline]
 pub fn cross_product_sign(pt1: Point64, pt2: Point64, pt3: Point64) -> i32 {
-    // Use i128 for exact arithmetic (available on all Rust platforms)
+    // The differences always fit i128; each product must fit it too
     let a = pt2.x as i128 - pt1.x as i128;
     let b = pt3.y as i128 - pt2.y as i128;
     let c = pt2.y as i128 - pt1.y as i128;
@@ -1648,6 +2019,14 @@ pub fn cross_product_sign(pt1: Point64, pt2: Point64, pt3: Point64) -> i32 {
     } else {
         0
     }
+}
+
+/// cross_product_sign for points whose pairwise coordinate differences fit i64,
+/// which the caller must ensure: it subtracts in i64 and widens only to multiply
+/// Direct port from clipper.core.h CrossProductSign
+#[inline]
+pub(crate) fn cross_product_sign_narrow(pt1: Point64, pt2: Point64, pt3: Point64) -> i32 {
+    compare_products(pt2.x - pt1.x, pt3.y - pt2.y, pt2.y - pt1.y, pt3.x - pt2.x)
 }
 
 /// Check if two line segments intersect
@@ -1715,7 +2094,8 @@ pub fn segments_intersect(
 }
 
 /// Get the closest point on a segment to an off-segment point
-/// Direct port from clipper.core.h line 1024
+/// Port from clipper.core.h GetClosestPointOnSegment; unlike C++ (undefined
+/// there), an overflowing final integer add saturates
 #[inline]
 pub fn get_closest_point_on_segment<T>(off_pt: Point<T>, seg1: Point<T>, seg2: Point<T>) -> Point<T>
 where
@@ -1724,17 +2104,18 @@ where
     if seg1.x == seg2.x && seg1.y == seg2.y {
         return seg1;
     }
-    let dx = seg2.x.to_f64() - seg1.x.to_f64();
-    let dy = seg2.y.to_f64() - seg1.y.to_f64();
-    let mut q =
-        (off_pt.x.to_f64() - seg1.x.to_f64()) * dx + (off_pt.y.to_f64() - seg1.y.to_f64()) * dy;
+    let dx = seg2.x.sub_to_f64(seg1.x);
+    let dy = seg2.y.sub_to_f64(seg1.y);
+    let mut q = off_pt.x.sub_to_f64(seg1.x) * dx + off_pt.y.sub_to_f64(seg1.y) * dy;
     q /= sqr(dx) + sqr(dy);
     q = q.clamp(0.0, 1.0);
     if T::is_integral() {
-        // C++ applies nearbyint to q*dx and q*dy before adding to seg1
+        // C++ applies RoundToInt64 to q*dx and q*dy before adding to seg1. The add only
+        // overflows for out-of-range input (undefined in C++)
+        let rounded = |v: f64| T::from_int64(round_to_int64(v));
         Point {
-            x: T::from_f64(seg1.x.to_f64() + nearbyint_f64(q * dx)),
-            y: T::from_f64(seg1.y.to_f64() + nearbyint_f64(q * dy)),
+            x: seg1.x.add_saturating(rounded(q * dx)),
+            y: seg1.y.add_saturating(rounded(q * dy)),
             #[cfg(feature = "using_z")]
             z: 0,
         }
@@ -1749,7 +2130,7 @@ where
 }
 
 /// Perpendicular distance squared from a point to a line defined by two points
-/// Direct port from clipper.core.h line 840
+/// Direct port from clipper.core.h PerpendicDistFromLineSqrd (line 878)
 /// Uses the formula: (Ax3 + By3 + C)^2 / (A^2 + B^2)
 /// where A, B, C define the line equation
 #[inline]
@@ -1757,10 +2138,10 @@ pub fn perpendic_dist_from_line_sqrd<T>(pt: Point<T>, line1: Point<T>, line2: Po
 where
     T: Copy + ToF64,
 {
-    let a = pt.x.to_f64() - line1.x.to_f64();
-    let b = pt.y.to_f64() - line1.y.to_f64();
-    let c = line2.x.to_f64() - line1.x.to_f64();
-    let d = line2.y.to_f64() - line1.y.to_f64();
+    let a = pt.x.sub_to_f64(line1.x);
+    let b = pt.y.sub_to_f64(line1.y);
+    let c = line2.x.sub_to_f64(line1.x);
+    let d = line2.y.sub_to_f64(line1.y);
     if c == 0.0 && d == 0.0 {
         return 0.0;
     }
@@ -1768,18 +2149,22 @@ where
 }
 
 /// Generate an elliptical path inscribed in a rectangle
-/// Direct port from clipper.core.h Ellipse(const Rect<T>&) overload
+/// Port from clipper.h `Ellipse(const Rect<T>&)`; unlike C++ (undefined there), the midpoint
+/// and dimensions of a rect near the i64 limits don't overflow
 pub fn ellipse_rect64(rect: &Rect64, steps: usize) -> Path64 {
+    let (left, top) = (i128::from(rect.left), i128::from(rect.top));
+    let (right, bottom) = (i128::from(rect.right), i128::from(rect.bottom));
     ellipse_point64(
-        rect.mid_point(),
-        rect.width() as f64 * 0.5,
-        rect.height() as f64 * 0.5,
+        // a midpoint of two i64 values fits i64
+        Point64::new(((left + right) / 2) as i64, ((top + bottom) / 2) as i64),
+        (right - left) as f64 * 0.5,
+        (bottom - top) as f64 * 0.5,
         steps,
     )
 }
 
 /// Generate an elliptical path inscribed in a rectangle
-/// Direct port from clipper.core.h Ellipse(const Rect<T>&) overload
+/// Direct port from clipper.core.h `Ellipse(const Rect<T>&)` overload
 pub fn ellipse_rect_d(rect: &RectD, steps: usize) -> PathD {
     ellipse_point_d(
         rect.mid_point(),
@@ -1789,74 +2174,100 @@ pub fn ellipse_rect_d(rect: &RectD, steps: usize) -> PathD {
     )
 }
 
-/// Generate an elliptical path around a center point
-/// Direct port from clipper.h line 613 (Ellipse template function)
-pub fn ellipse_point64(center: Point64, radius_x: f64, radius_y: f64, steps: usize) -> Path64 {
-    if radius_x <= 0.0 {
-        return Path64::new();
-    }
+/// The radii and step count of an ellipse, or None where there is no ellipse: for a radius
+/// that is zero, negative or not finite (after substituting radius_x for a nonpositive
+/// radius_y), or an automatic step count an int can't hold.
+/// Port from clipper.h Ellipse; unlike C++, a helper, as the integer and double ellipses
+/// are separate functions
+fn ellipse_shape(radius_x: f64, radius_y: f64, steps: usize) -> Option<(f64, usize)> {
     let radius_y = if radius_y <= 0.0 { radius_x } else { radius_y };
-    let steps = if steps <= 2 {
-        (constants::PI * ((radius_x + radius_y) / 2.0).sqrt()) as usize
-    } else {
-        steps
-    };
-    if steps == 0 {
-        return Path64::new();
+
+    // as with a radius of zero, a radius that isn't finite gives no ellipse
+    if !(radius_x > 0.0 && radius_x.is_finite() && radius_y.is_finite()) {
+        return None;
     }
 
+    if steps > 2 {
+        return Some((radius_y, steps));
+    }
+
+    // a half unit of accuracy needs this many steps, and a circle needing more than an int
+    // holds can't be built
+    let needed = constants::PI * ((radius_x + radius_y) / 2.0).sqrt();
+    // `needed` can't be NaN past the guard above, so this is C++'s `!(needed < limit)`
+    if needed >= f64::from(i32::MAX) + 1.0 {
+        return None;
+    }
+
+    // one step keeps a tiny radius's single point without dividing by zero
+    Some((radius_y, (needed as usize).max(1)))
+}
+
+/// The offsets from the center, as factors of the radii, of an ellipse's points after
+/// its first
+/// Port from clipper.h Ellipse; unlike C++, an iterator
+fn ellipse_unit_vectors(steps: usize) -> impl Iterator<Item = (f64, f64)> {
     let si = (2.0 * constants::PI / steps as f64).sin();
     let co = (2.0 * constants::PI / steps as f64).cos();
-    let mut dx = co;
-    let mut dy = si;
+    std::iter::successors(Some((co, si)), move |&(dx, dy)| {
+        Some((dx * co - dy * si, dy * co + dx * si))
+    })
+    .take(steps - 1)
+}
+
+/// Generate an elliptical path around a center point. A `radius_y` of zero or less
+/// (-infinity included) falls back to `radius_x`, giving a circle. The path is empty for a
+/// `radius_x` that is zero, negative or not finite, a `radius_y` that is NaN or +infinity,
+/// an automatic step count (`steps <= 2`) past `i32::MAX`, and where a rounded coordinate
+/// leaves the open range (-2^61, 2^61).
+/// Direct port from clipper.h Ellipse (the Point64 instance)
+pub fn ellipse_point64(center: Point64, radius_x: f64, radius_y: f64, steps: usize) -> Path64 {
+    let Some((radius_y, steps)) = ellipse_shape(radius_x, radius_y, steps) else {
+        return Path64::new();
+    };
+
+    // as for any Path64, a point must lie within the coordinate range
+    let point = |x: f64, y: f64| {
+        let limit = constants::MAX_COORD_D;
+        let (x, y) = (x.round(), y.round());
+        (x > -limit && x < limit && y > -limit && y < limit)
+            .then(|| Point64::new(x as i64, y as i64))
+    };
+
     let mut result = Path64::with_capacity(steps);
-    result.push(Point64::new(
-        (center.x as f64 + radius_x).round() as i64,
-        center.y,
-    ));
-    for _ in 1..steps {
-        result.push(Point64::new(
-            (center.x as f64 + radius_x * dx).round() as i64,
-            (center.y as f64 + radius_y * dy).round() as i64,
-        ));
-        let x = dx * co - dy * si;
-        dy = dy * co + dx * si;
-        dx = x;
+    // C++ passes center.y through double
+    let Some(first) = point(center.x as f64 + radius_x, center.y as f64) else {
+        return Path64::new();
+    };
+    result.push(first);
+    for (dx, dy) in ellipse_unit_vectors(steps) {
+        let Some(pt) = point(
+            center.x as f64 + radius_x * dx,
+            center.y as f64 + radius_y * dy,
+        ) else {
+            return Path64::new();
+        };
+        result.push(pt);
     }
     result
 }
 
-/// Generate an elliptical path around a center point (PointD version)
-/// Direct port from clipper.h line 613 (Ellipse template function)
+/// Generate an elliptical path around a center point (PointD version). A `radius_y` of
+/// zero or less (-infinity included) falls back to `radius_x`, giving a circle. The path is
+/// empty for a `radius_x` that is zero, negative or not finite, a `radius_y` that is NaN or
+/// +infinity, and an automatic step count (`steps <= 2`) past `i32::MAX`.
+/// Direct port from clipper.h Ellipse (the PointD instance)
 pub fn ellipse_point_d(center: PointD, radius_x: f64, radius_y: f64, steps: usize) -> PathD {
-    if radius_x <= 0.0 {
+    let Some((radius_y, steps)) = ellipse_shape(radius_x, radius_y, steps) else {
         return PathD::new();
-    }
-    let radius_y = if radius_y <= 0.0 { radius_x } else { radius_y };
-    let steps = if steps <= 2 {
-        (constants::PI * ((radius_x + radius_y) / 2.0).sqrt()) as usize
-    } else {
-        steps
     };
-    if steps == 0 {
-        return PathD::new();
-    }
 
-    let si = (2.0 * constants::PI / steps as f64).sin();
-    let co = (2.0 * constants::PI / steps as f64).cos();
-    let mut dx = co;
-    let mut dy = si;
     let mut result = PathD::with_capacity(steps);
     result.push(PointD::new(center.x + radius_x, center.y));
-    for _ in 1..steps {
-        result.push(PointD::new(
-            center.x + radius_x * dx,
-            center.y + radius_y * dy,
-        ));
-        let x = dx * co - dy * si;
-        dy = dy * co + dx * si;
-        dx = x;
-    }
+    result.extend(
+        ellipse_unit_vectors(steps)
+            .map(|(dx, dy)| PointD::new(center.x + radius_x * dx, center.y + radius_y * dy)),
+    );
     result
 }
 

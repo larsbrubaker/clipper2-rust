@@ -3,7 +3,7 @@
 //! Direct port from clipper.version.h
 
 /// Clipper2 library version string
-pub const CLIPPER2_VERSION: &str = "1.5.4";
+pub const CLIPPER2_VERSION: &str = "3.0.0";
 
 #[cfg(test)]
 mod tests {
@@ -11,7 +11,7 @@ mod tests {
 
     #[test]
     fn test_version_string() {
-        assert_eq!(CLIPPER2_VERSION, "1.5.4");
+        assert_eq!(CLIPPER2_VERSION, "3.0.0");
         // Version string is non-empty by definition - no need to test
     }
 

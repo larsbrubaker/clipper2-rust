@@ -13,14 +13,15 @@
 //! Provides `ClipperOffset` for inflating/shrinking paths by a specified delta.
 
 use crate::core::{
-    area, constants, cross_product_two_vectors, dot_product_two_vectors, ellipse_point64,
-    get_segment_intersect_pt_d, reflect_point, strip_duplicates_path, translate_point, Path64,
-    PathD, Paths64, Point64, PointD, Rect64,
+    constants, cross_product_sign, cross_product_two_vectors, distance_sqr,
+    dot_product_two_vectors, ellipse_point64, ellipse_point_d, errors, get_line_intersect_pt_d,
+    reflect_point, translate_point, Path64, PathD, Paths64, Point64, PointD, Rect64,
 };
 use crate::engine::ClipType;
 #[cfg(feature = "using_z")]
 use crate::engine::ZCallback64;
 use crate::engine_public::{Clipper64, PolyTree64};
+use crate::offset_orientation::{set_group_orientations, Group};
 use crate::FillRule;
 #[cfg(feature = "using_z")]
 use std::{cell::RefCell, rc::Rc};
@@ -35,7 +36,18 @@ const FLOATING_POINT_TOLERANCE: f64 = 1e-12;
 /// When arc_tolerance is 0, the calculated default arc tolerance
 /// (offset_radius * arc_const) generally produces good (smooth) arc
 /// approximations without producing excessively small segment lengths.
+/// See also: <https://github.com/PolyClipping/Clipper2/wiki/Trigonometry>
 const ARC_CONST: f64 = 0.002;
+
+/// The largest double below MAX_COORD_D (2^61 - 256), and so the largest delta magnitude,
+/// which a clamped delta takes.
+/// Direct port from clipper.offset.cpp max_delta
+const MAX_DELTA: f64 = ((1u64 << 61) - 256) as f64;
+
+/// Clamping caps a full circle's arc steps here, which still builds an arc of any delta and
+/// fits an int.
+/// Direct port from clipper.offset.cpp clamped_steps_per_360
+const CLAMPED_STEPS_PER_360: f64 = (1u32 << 20) as f64;
 
 // ---------------------------------------------------------------------------
 // Enums
@@ -76,39 +88,12 @@ pub enum EndType {
 /// Delta callback type for variable offset.
 /// Called for each vertex to determine the offset delta at that point.
 /// Parameters: (path, path_normals, curr_idx, prev_idx) -> delta
-pub type DeltaCallback64 = Box<dyn Fn(&Path64, &PathD, usize, usize) -> f64>;
+/// It may keep state, which lasts as long as the offsetter holds the callback.
+pub type DeltaCallback64 = Box<dyn FnMut(&Path64, &PathD, usize, usize) -> f64>;
 
 // ---------------------------------------------------------------------------
 // Helper functions (module-level, matching C++ file-scope functions)
 // ---------------------------------------------------------------------------
-
-/// Find the lowest (highest y) closed path and determine its orientation.
-/// Direct port from clipper.offset.cpp GetLowestClosedPathInfo.
-fn get_lowest_closed_path_info(paths: &Paths64) -> (Option<usize>, bool) {
-    let mut idx: Option<usize> = None;
-    let mut bot_pt = Point64::new(i64::MAX, i64::MIN);
-    let mut is_neg_area = false;
-
-    for (i, path_i) in paths.iter().enumerate() {
-        let mut a: f64 = f64::MAX;
-        for pt in path_i {
-            if (pt.y < bot_pt.y) || (pt.y == bot_pt.y && pt.x >= bot_pt.x) {
-                continue;
-            }
-            if a == f64::MAX {
-                a = area(path_i);
-                if a == 0.0 {
-                    break; // invalid closed path
-                }
-                is_neg_area = a < 0.0;
-            }
-            idx = Some(i);
-            bot_pt.x = pt.x;
-            bot_pt.y = pt.y;
-        }
-    }
-    (idx, is_neg_area)
-}
 
 /// Hypotenuse calculation.
 /// Direct port from clipper.offset.cpp Hypot.
@@ -157,11 +142,23 @@ fn get_avg_unit_vector(vec1: &PointD, vec2: &PointD) -> PointD {
 }
 
 /// Check if the end type represents a closed path.
-/// Direct port from clipper.offset.cpp IsClosedPath.
+/// Direct port from clipper.offset.cpp IsClosedPath; C++ repeats it inline in the Group
+/// constructor, where the Rust port calls it.
 #[inline]
-#[allow(dead_code)]
-fn is_closed_path(et: EndType) -> bool {
+pub(crate) fn is_closed_path(et: EndType) -> bool {
     et == EndType::Polygon || et == EndType::Joined
+}
+
+/// True when every vertex lies on one line, so the path encloses no area.
+/// Direct port from clipper.offset.cpp IsFlat.
+fn is_flat(path: &Path64) -> bool {
+    let Some(first) = path.iter().position(|&pt| pt != path[0]) else {
+        return true;
+    };
+    let pt1 = path[first];
+    path[first + 1..]
+        .iter()
+        .all(|&pt| cross_product_sign(path[0], pt1, pt) == 0)
 }
 
 /// Get perpendicular offset point (returns Point64, rounds coordinates).
@@ -198,49 +195,58 @@ fn negate_path(path: &mut PathD) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Group struct (internal)
-// ---------------------------------------------------------------------------
-
-/// Internal grouping of paths with shared join/end types.
-/// Direct port from ClipperOffset::Group (clipper.offset.h line 35-43).
-struct Group {
-    paths_in: Paths64,
-    lowest_path_idx: Option<usize>,
-    is_reversed: bool,
-    join_type: JoinType,
-    end_type: EndType,
+/// A coordinate clamped here converts to int64 safely, to be saturated to the coordinate
+/// range as an integer later.
+/// Direct port from clipper.offset.cpp ClampCoord
+#[inline]
+fn clamp_coord(v: f64) -> f64 {
+    v.clamp(constants::MIN_COORD_D, constants::MAX_COORD_D)
 }
 
-impl Group {
-    /// Construct a new Group, stripping duplicates and determining orientation.
-    /// Direct port from ClipperOffset::Group constructor (clipper.offset.cpp line 139-162).
-    fn new(paths: &Paths64, join_type: JoinType, end_type: EndType) -> Self {
-        let mut paths_in = paths.clone();
-        let is_joined = end_type == EndType::Polygon || end_type == EndType::Joined;
+/// Adds an offset to a centre as Ellipse does, but keeps a large centre's precision and
+/// saturates the sum to the coordinate range without overflowing.
+/// Direct port from clipper.offset.cpp SaturatedSum
+fn saturated_sum(centre: i64, offset: f64) -> i64 {
+    const EXACT_LIMIT: i64 = 1 << 53;
+    const MIN: i64 = constants::MIN_COORD;
+    const MAX: i64 = constants::MAX_COORD;
 
-        for p in paths_in.iter_mut() {
-            strip_duplicates_path(p, is_joined);
-        }
+    // a double holds such a centre exactly, so this is Ellipse's own sum
+    if (-EXACT_LIMIT..=EXACT_LIMIT).contains(&centre) {
+        return (clamp_coord(centre as f64 + offset).round() as i64).clamp(MIN, MAX);
+    }
 
-        let (lowest_path_idx, is_reversed) = if end_type == EndType::Polygon {
-            let (idx, is_neg_area) = get_lowest_closed_path_info(&paths_in);
-            // The lowermost path must be an outer path, so if its orientation is
-            // negative, then flag the whole group as 'reversed' (will negate delta etc.)
-            // as this is much more efficient than reversing every path.
-            let is_reversed = idx.is_some() && is_neg_area;
-            (idx, is_reversed)
-        } else {
-            (None, false)
-        };
+    // a double would drop this centre's low bits, so the origin's rounded offset is
+    // translated in int64 instead
+    let d = offset.round() as i64;
+    centre.clamp(MIN - d, MAX - d) + d
+}
 
-        Group {
-            paths_in,
-            lowest_path_idx,
-            is_reversed,
-            join_type,
-            end_type,
-        }
+/// Shifted by MAX_COORD, an in-range coordinate lies within 0..2 * MAX_COORD, and any
+/// other makes it or its distance to 2 * MAX_COORD wrap and set the top bit. OR-ing them
+/// has no branch, so the compiler can vectorise this pass.
+/// Direct port from clipper.offset.cpp RangeBits (the Path64 overload)
+fn range_bits(path: &Path64) -> u64 {
+    const SHIFT: u64 = constants::MAX_COORD as u64;
+    const SPAN: u64 = 2 * SHIFT;
+
+    path.iter().fold(0, |bits, pt| {
+        let x = (pt.x as u64).wrapping_add(SHIFT);
+        let y = (pt.y as u64).wrapping_add(SHIFT);
+        bits | x | SPAN.wrapping_sub(x) | y | SPAN.wrapping_sub(y)
+    })
+}
+
+/// Direct port from clipper.offset.cpp RangeBits (the Paths64 overload)
+pub(crate) fn paths_range_bits(paths: &Paths64) -> u64 {
+    paths.iter().fold(0, |bits, path| bits | range_bits(path))
+}
+
+/// Direct port from clipper.offset.cpp SaturateToCoordRange
+pub(crate) fn saturate_to_coord_range(paths: &mut Paths64) {
+    for pt in paths.iter_mut().flatten() {
+        pt.x = pt.x.clamp(constants::MIN_COORD, constants::MAX_COORD);
+        pt.y = pt.y.clamp(constants::MIN_COORD, constants::MAX_COORD);
     }
 }
 
@@ -265,16 +271,18 @@ pub struct ClipperOffset {
     step_cos: f64,
     norms: PathD,
     path_out: Path64,
-    solution: Paths64,
     groups: Vec<Group>,
     join_type: JoinType,
-    end_type: EndType,
 
     // User-configurable parameters
     miter_limit: f64,
     arc_tolerance: f64,
     preserve_collinear: bool,
     reverse_solution: bool,
+    non_negative_input: bool,
+    clamp_to_range: bool,
+    /// this execution may emit concave round joins as their crossing point
+    concave_crossings: bool,
 
     // Callbacks
     delta_callback: Option<DeltaCallback64>,
@@ -284,6 +292,13 @@ pub struct ClipperOffset {
     // self and instead shares ownership of the user callback.
     #[cfg(feature = "using_z")]
     z_callback: Option<Rc<RefCell<Box<dyn ZCallback64 + 'static>>>>,
+}
+
+/// The default arguments of the clipper.offset.h ClipperOffset constructor
+impl Default for ClipperOffset {
+    fn default() -> Self {
+        Self::new_default()
+    }
 }
 
 impl ClipperOffset {
@@ -309,14 +324,15 @@ impl ClipperOffset {
             step_cos: 0.0,
             norms: PathD::new(),
             path_out: Path64::new(),
-            solution: Paths64::new(),
             groups: Vec::new(),
             join_type: JoinType::Bevel,
-            end_type: EndType::Polygon,
             miter_limit,
             arc_tolerance,
             preserve_collinear,
             reverse_solution,
+            non_negative_input: false,
+            clamp_to_range: false,
+            concave_crossings: false,
             delta_callback: None,
             #[cfg(feature = "using_z")]
             z_callback: None,
@@ -376,6 +392,39 @@ impl ClipperOffset {
         self.reverse_solution = reverse_solution;
     }
 
+    /// Get the non_negative_input flag.
+    pub fn non_negative_input(&self) -> bool {
+        self.non_negative_input
+    }
+
+    /// Enable only when the combined input winds nowhere negatively after group
+    /// orientation, as for any boolean result. Growing round offsets then emit
+    /// some concave joins as the single point where their offset edges cross.
+    /// That rounds differently, so boundaries may move by about a unit and
+    /// features narrower than that may open or close. Under `using_z`, output z
+    /// values and z callback invocations may differ.
+    /// Direct port from clipper.offset.h ClipperOffset::NonNegativeInput
+    pub fn set_non_negative_input(&mut self, non_negative_input: bool) {
+        self.non_negative_input = non_negative_input;
+    }
+
+    /// Get the clamp_to_range flag.
+    /// Direct port from clipper.offset.h ClipperOffset::ClampToRange
+    pub fn clamp_to_range(&self) -> bool {
+        self.clamp_to_range
+    }
+
+    /// Enable to clamp what would otherwise fail with `RANGE_ERROR_I`. A delta whose
+    /// magnitude reaches MAX_COORD, from `execute` or the delta callback, keeps its sign at
+    /// the largest magnitude below MAX_COORD. Input and output coordinates beyond MIN_COORD
+    /// or MAX_COORD saturate to that limit, which can cut across the region where an edge
+    /// left the range. Arc steps are capped at a rate of 2^20 per full circle, so arcs can
+    /// be coarser than the arc tolerance asks. A NaN delta can't be clamped and still fails.
+    /// Direct port from clipper.offset.h ClipperOffset::ClampToRange
+    pub fn set_clamp_to_range(&mut self, clamp_to_range: bool) {
+        self.clamp_to_range = clamp_to_range;
+    }
+
     /// Set the delta callback for variable offset.
     /// Direct port from ClipperOffset::SetDeltaCallback.
     pub fn set_delta_callback(&mut self, cb: Option<DeltaCallback64>) {
@@ -388,6 +437,14 @@ impl ClipperOffset {
     #[cfg(feature = "using_z")]
     pub fn set_z_callback(&mut self, cb: impl ZCallback64 + 'static) {
         self.z_callback = Some(Rc::new(RefCell::new(Box::new(cb))));
+    }
+
+    /// Remove the z callback, keeping the added paths
+    /// Port from clipper.offset.h ClipperOffset::SetZCallback(nullptr); unlike C++,
+    /// `set_z_callback` takes a callback by value, so removal is its own method
+    #[cfg(feature = "using_z")]
+    pub fn clear_z_callback(&mut self) {
+        self.z_callback = None;
     }
 
     // ------------------------------------------------------------------
@@ -423,26 +480,36 @@ impl ClipperOffset {
     /// Execute the offset operation, storing results in `paths`.
     /// Direct port from ClipperOffset::Execute(double, Paths64&)
     /// (clipper.offset.cpp line 636-642).
+    ///
+    /// # Panics
+    /// If one execution outgrows the [arena limit](crate#arena-limit) of
+    /// 4,294,967,295 slots per arena
     pub fn execute(&mut self, delta: f64, paths: &mut Paths64) {
         paths.clear();
-        self.solution.clear();
-        self.execute_internal(delta, None);
-        std::mem::swap(&mut self.solution, paths);
+        self.execute_internal(delta, paths, None);
     }
 
     /// Execute the offset operation, storing results in a `PolyTree64`.
     /// Direct port from ClipperOffset::Execute(double, PolyTree64&)
     /// (clipper.offset.cpp line 645-653).
+    ///
+    /// # Panics
+    /// If one execution outgrows the [arena limit](crate#arena-limit) of
+    /// 4,294,967,295 slots per arena
     pub fn execute_tree(&mut self, delta: f64, polytree: &mut PolyTree64) {
         polytree.clear();
-        self.solution.clear();
-        self.execute_internal(delta, Some(polytree));
-        self.solution.clear();
+        // local, so a panicking callback drops the finished paths
+        let mut paths = Paths64::new();
+        self.execute_internal(delta, &mut paths, Some(polytree));
     }
 
     /// Execute using a delta callback for variable offset.
     /// Direct port from ClipperOffset::Execute(DeltaCallback64, Paths64&)
     /// (clipper.offset.cpp line 655-659).
+    ///
+    /// # Panics
+    /// If one execution outgrows the [arena limit](crate#arena-limit) of
+    /// 4,294,967,295 slots per arena
     pub fn execute_with_callback(&mut self, delta_cb: DeltaCallback64, paths: &mut Paths64) {
         self.delta_callback = Some(delta_cb);
         self.execute(1.0, paths);
@@ -466,68 +533,12 @@ impl ClipperOffset {
         result
     }
 
-    /// Check if the groups have reversed orientation.
-    /// Direct port from ClipperOffset::CheckReverseOrientation (clipper.offset.cpp line 561-572).
-    fn check_reverse_orientation(&self) -> bool {
-        // nb: this assumes there's consistency in orientation between groups
-        for g in &self.groups {
-            if g.end_type == EndType::Polygon {
-                return g.is_reversed;
-            }
-        }
-        false
-    }
-
-    /// Core internal execution logic.
-    /// Direct port from ClipperOffset::ExecuteInternal (clipper.offset.cpp line 574-634).
-    fn execute_internal(&mut self, delta: f64, polytree: Option<&mut PolyTree64>) {
-        self.error_code = 0;
-        if self.groups.is_empty() {
-            return;
-        }
-        self.solution.reserve(self.calc_solution_capacity());
-
-        if delta.abs() < 0.5 {
-            // offset is insignificant - just copy paths
-            let mut sol_size = 0;
-            for group in &self.groups {
-                sol_size += group.paths_in.len();
-            }
-            self.solution.reserve(sol_size);
-            for group in &self.groups {
-                self.solution.extend(group.paths_in.iter().cloned());
-            }
-        } else {
-            self.temp_lim = if self.miter_limit <= 1.0 {
-                2.0
-            } else {
-                2.0 / (self.miter_limit * self.miter_limit)
-            };
-
-            self.delta = delta;
-            // Process each group - we need indices because do_group_offset
-            // borrows self mutably
-            for i in 0..self.groups.len() {
-                self.do_group_offset(i);
-                if self.error_code != 0 {
-                    self.solution.clear();
-                }
-            }
-        }
-
-        if self.solution.is_empty() {
-            return;
-        }
-
-        let paths_reversed = self.check_reverse_orientation();
-        // Clean up self-intersections using Clipper64 union
-        let mut c = Clipper64::new();
+    /// Direct port from clipper.offset.cpp ClipperOffset::InitClipper.
+    fn init_clipper(&self, c: &mut Clipper64) {
         c.set_preserve_collinear(self.preserve_collinear);
-        // The solution should retain the orientation of the input
-        c.set_reverse_solution(self.reverse_solution != paths_reversed);
         // C++ always installs the ZCB proxy under USINGZ (even with no user
-        // callback) so offset z values survive the finishing union
-        // Direct port from clipper.offset.cpp line 543 (ClipperOffset::ZCB)
+        // callback) so offset z values survive the union
+        // Direct port from clipper.offset.cpp ClipperOffset::ZCB
         #[cfg(feature = "using_z")]
         {
             let user_cb = self.z_callback.clone();
@@ -543,19 +554,162 @@ impl ClipperOffset {
                 }
             });
         }
-        c.add_subject(&self.solution);
+    }
 
-        let fill_rule = if paths_reversed {
-            FillRule::Negative
-        } else {
-            FillRule::Positive
+    /// A delta past MAX_COORD, infinite or NaN can put offset points beyond what Point64
+    /// holds. Returns the delta to use: clamping keeps its sign at the largest valid
+    /// magnitude, but a NaN has no magnitude to clamp, so it fails either way. None once
+    /// the offset has failed here.
+    /// Port from clipper.offset.cpp ClipperOffset::CheckDelta; unlike C++, which takes a
+    /// reference, it returns the delta
+    fn check_delta(&mut self, delta: f64) -> Option<f64> {
+        if delta.abs() < constants::MAX_COORD_D {
+            return Some(delta);
+        }
+
+        if self.clamp_to_range && !delta.is_nan() {
+            return Some(MAX_DELTA.copysign(delta));
+        }
+
+        self.error_code |= errors::RANGE_ERROR_I;
+        None
+    }
+
+    /// The unions that tidy an offset need its points within MAX_COORD, which a large delta
+    /// or miter can carry them past. Clamping saturates each coordinate beyond it instead,
+    /// which only this rare path pays for.
+    /// Direct port from clipper.offset.cpp ClipperOffset::FitToCoordRange
+    fn fit_to_coord_range(&mut self, paths: &mut Paths64) -> bool {
+        if paths_range_bits(paths) >> 63 == 0 {
+            return true;
+        }
+
+        if !self.clamp_to_range {
+            self.error_code |= errors::RANGE_ERROR_I;
+            return false;
+        }
+
+        saturate_to_coord_range(paths);
+        true
+    }
+
+    /// Replace the last solution path with the regions its positive winding
+    /// encloses.
+    /// Port from clipper.offset.cpp ClipperOffset::KeepGrownRegions; unlike
+    /// C++, the `solution` is a parameter.
+    fn keep_grown_regions(&mut self, solution: &mut Paths64) {
+        let mut subject: Paths64 = solution.pop().into_iter().collect();
+        if !self.fit_to_coord_range(&mut subject) {
+            return;
+        }
+
+        // growth is always wound positively, so a positive union removes the eroded regions
+        let mut c = Clipper64::new();
+        self.init_clipper(&mut c);
+        c.add_subject(&subject);
+        let mut grown = Paths64::new();
+        c.execute(ClipType::Union, FillRule::Positive, &mut grown, None);
+        solution.append(&mut grown);
+    }
+
+    /// Core internal execution logic.
+    /// Port from clipper.offset.cpp ClipperOffset::ExecuteInternal; unlike C++,
+    /// the `solution` it writes into is a parameter (of this and the offset
+    /// methods below), not a member.
+    fn execute_internal(
+        &mut self,
+        delta: f64,
+        solution: &mut Paths64,
+        polytree: Option<&mut PolyTree64>,
+    ) {
+        self.error_code = 0;
+        let Some(delta) = self.check_delta(delta) else {
+            return;
         };
+        if self.groups.is_empty() {
+            return;
+        }
+        if !self.clamp_to_range && self.groups.iter().any(|g| g.out_of_range) {
+            self.error_code |= errors::RANGE_ERROR_I;
+            return;
+        }
+        solution.reserve(self.calc_solution_capacity());
+        set_group_orientations(&mut self.groups);
 
+        if delta.abs() < 0.5 {
+            // offset is insignificant
+            let mut sol_size = 0;
+            for group in &self.groups {
+                sol_size += group.paths_in.len();
+            }
+            solution.reserve(sol_size);
+            for group in &self.groups {
+                // an open path is only as wide as its delta, so an insignificant delta leaves
+                // nothing
+                if group.end_type != EndType::Polygon {
+                    continue;
+                }
+                for (i, path) in group.paths_in.iter().enumerate() {
+                    if group.is_stray(i) {
+                        continue;
+                    }
+                    let mut path = path.clone();
+                    if group.is_reversed {
+                        path.reverse();
+                    }
+                    solution.push(path);
+                }
+            }
+        } else {
+            self.concave_crossings = self.non_negative_input
+                && delta > 0.0
+                && delta < (1u64 << 44) as f64
+                && self.delta_callback.is_none()
+                && self
+                    .groups
+                    .iter()
+                    .all(|g| g.join_type == JoinType::Round && g.end_type == EndType::Polygon);
+
+            self.temp_lim = if self.miter_limit <= 1.0 {
+                2.0
+            } else {
+                2.0 / (self.miter_limit * self.miter_limit)
+            };
+
+            self.delta = delta;
+            // Process each group - we need indices because do_group_offset
+            // borrows self mutably
+            for i in 0..self.groups.len() {
+                self.do_group_offset(i, solution);
+                if self.error_code != 0 {
+                    solution.clear();
+                    break;
+                }
+            }
+        }
+
+        if solution.is_empty() {
+            return;
+        }
+
+        // an insignificant offset only copied the input, which its group already checked
+        if delta.abs() >= 0.5 && !self.fit_to_coord_range(solution) {
+            solution.clear();
+            return;
+        }
+
+        // Clean up self-intersections using Clipper64 union
+        let mut c = Clipper64::new();
+        self.init_clipper(&mut c);
+        c.set_reverse_solution(self.reverse_solution);
+        c.add_subject(solution);
+
+        // outers are wound positively, whatever the orientation of the input
         if let Some(tree) = polytree {
             let mut open_paths = Paths64::new();
-            c.execute_tree(ClipType::Union, fill_rule, tree, &mut open_paths);
+            c.execute_tree(ClipType::Union, FillRule::Positive, tree, &mut open_paths);
         } else {
-            c.execute(ClipType::Union, fill_rule, &mut self.solution, None);
+            c.execute(ClipType::Union, FillRule::Positive, solution, None);
         }
     }
 
@@ -576,6 +730,35 @@ impl ClipperOffset {
         }
         self.norms
             .push(get_unit_normal(path.last().unwrap(), &path[0]));
+    }
+
+    /// Calculate the number of steps required to approximate a circle
+    /// (see <https://github.com/PolyClipping/Clipper2/wiki/Trigonometry>).
+    /// arc_tol - when arc_tolerance is undefined (0) then curve imprecision
+    /// will be relative to the size of the offset (delta). Obviously very
+    /// large offsets will almost always require much less precision.
+    /// Direct port from ClipperOffset::SetArcSteps (clipper.offset.cpp).
+    fn set_arc_steps(&mut self, delta: f64) {
+        let abs_delta = delta.abs();
+        let arc_tol = if self.arc_tolerance > FLOATING_POINT_TOLERANCE {
+            abs_delta.min(self.arc_tolerance)
+        } else {
+            abs_delta * ARC_CONST
+        };
+
+        let mut steps_per_360 =
+            (constants::PI / (1.0 - arc_tol / abs_delta).acos()).min(abs_delta * constants::PI);
+
+        if self.clamp_to_range && steps_per_360 > CLAMPED_STEPS_PER_360 {
+            steps_per_360 = CLAMPED_STEPS_PER_360;
+        }
+
+        self.step_sin = (2.0 * constants::PI / steps_per_360).sin();
+        self.step_cos = (2.0 * constants::PI / steps_per_360).cos();
+        if delta < 0.0 {
+            self.step_sin = -self.step_sin;
+        }
+        self.steps_per_rad = steps_per_360 / (2.0 * constants::PI);
     }
 
     // ------------------------------------------------------------------
@@ -635,7 +818,7 @@ impl ClipperOffset {
 
         // Now offset the original vertex delta units along unit vector.
         // pt_q carries path[j].z like C++'s PointD(path[j]) conversion; the
-        // z survives translation but is zeroed by a computed intersection.
+        // z survives translation.
         let pt_q = PointD {
             x: path[j].x as f64,
             y: path[j].y as f64,
@@ -648,25 +831,29 @@ impl ClipperOffset {
         let pt2 = translate_point(&pt_q, self.group_delta * -vec.y, self.group_delta * vec.x);
         // Get 2 vertices along one edge offset
         let pt3 = get_perpendic_d(&path[k], &self.norms[k], self.group_delta);
-
-        if j == k {
-            let pt4 = PointD::new(
+        let pt4 = if j == k {
+            PointD::new(
                 pt3.x + vec.x * self.group_delta,
                 pt3.y + vec.y * self.group_delta,
-            );
-            let mut pt = pt_q;
-            get_segment_intersect_pt_d(pt1, pt2, pt3, pt4, &mut pt);
-            // Get the second intersect point through reflection
-            let reflected = reflect_point(&pt, &pt_q);
+            )
+        } else {
+            get_perpendic_d(&path[j], &self.norms[k], self.group_delta)
+        };
+        let mut pt = pt_q;
+        get_line_intersect_pt_d(pt1, pt2, pt3, pt4, &mut pt);
+        // the intersection clears z, but this point belongs to path[j]
+        #[cfg(feature = "using_z")]
+        {
+            pt.z = pt_q.z;
+        }
+
+        // Get the second intersect point through reflection
+        let reflected = reflect_point(&pt, &pt_q);
+        if j == k {
             self.path_out.push(Point64::from(&reflected));
             self.path_out.push(Point64::from(&pt));
         } else {
-            let pt4 = get_perpendic_d(&path[j], &self.norms[k], self.group_delta);
-            let mut pt = pt_q;
-            get_segment_intersect_pt_d(pt1, pt2, pt3, pt4, &mut pt);
             self.path_out.push(Point64::from(&pt));
-            // Get the second intersect point through reflection
-            let reflected = reflect_point(&pt, &pt_q);
             self.path_out.push(Point64::from(&reflected));
         }
     }
@@ -675,35 +862,67 @@ impl ClipperOffset {
     /// Direct port from ClipperOffset::DoMiter (clipper.offset.cpp line 258-271).
     fn do_miter(&mut self, path: &Path64, j: usize, k: usize, cos_a: f64) {
         let q = self.group_delta / (cos_a + 1.0);
+        let mut x = path[j].x as f64 + (self.norms[k].x + self.norms[j].x) * q;
+        let mut y = path[j].y as f64 + (self.norms[k].y + self.norms[j].y) * q;
+
+        // a large miter limit can carry a sharp join's point past what Point64 holds, even
+        // with delta in range
+        let limit = (1u64 << 63) as f64;
+        if !(x.abs() < limit && y.abs() < limit) {
+            if !self.clamp_to_range {
+                self.error_code |= errors::RANGE_ERROR_I;
+                return;
+            }
+
+            x = clamp_coord(x);
+            y = clamp_coord(y);
+        }
+
         self.path_out.push(Point64 {
-            x: (path[j].x as f64 + (self.norms[k].x + self.norms[j].x) * q).round() as i64,
-            y: (path[j].y as f64 + (self.norms[k].y + self.norms[j].y) * q).round() as i64,
+            x: x.round() as i64,
+            y: y.round() as i64,
             #[cfg(feature = "using_z")]
             z: path[j].z,
         });
     }
 
+    /// The steps an arc of `angle` radians takes, or None once the offset has
+    /// failed, as its solution is then dropped.
+    /// Port from clipper.offset.cpp ClipperOffset::DoRound; unlike C++, a helper
+    fn arc_step_count(&mut self, angle: f64) -> Option<i32> {
+        self.check_step_count((self.steps_per_rad * angle).ceil()) // #448, #456
+    }
+
+    /// `steps` as an int, or None once the offset has failed, here or before. An arc
+    /// needing more steps than an int holds can't be built, so it fails the offset. As in
+    /// C++, a failed offset returns before the int conversion: converting a rejected count
+    /// can raise FE_INVALID.
+    /// Port from clipper.offset.cpp ClipperOffset::DoRound and
+    /// ClipperOffset::DoGroupOffset; unlike C++, a helper, as both write it inline
+    fn check_step_count(&mut self, steps: f64) -> Option<i32> {
+        if steps.is_nan() || steps > f64::from(i32::MAX) {
+            self.error_code |= errors::RANGE_ERROR_I;
+        }
+
+        if self.error_code != 0 {
+            return None;
+        }
+
+        Some(steps as i32)
+    }
+
     /// Round join implementation.
     /// Direct port from ClipperOffset::DoRound (clipper.offset.cpp line 273-309).
     fn do_round(&mut self, path: &Path64, j: usize, k: usize, angle: f64) {
+        // when delta_callback is assigned, group_delta won't be constant,
+        // so the arc steps need recalculating for *every* vertex.
         if self.delta_callback.is_some() {
-            // When delta_callback is assigned, group_delta won't be constant,
-            // so we need to do these calculations for *every* vertex.
-            let abs_delta = self.group_delta.abs();
-            let arc_tol = if self.arc_tolerance > FLOATING_POINT_TOLERANCE {
-                abs_delta.min(self.arc_tolerance)
-            } else {
-                abs_delta * ARC_CONST
-            };
-            let steps_per_360 =
-                (constants::PI / (1.0 - arc_tol / abs_delta).acos()).min(abs_delta * constants::PI);
-            self.step_sin = (2.0 * constants::PI / steps_per_360).sin();
-            self.step_cos = (2.0 * constants::PI / steps_per_360).cos();
-            if self.group_delta < 0.0 {
-                self.step_sin = -self.step_sin;
-            }
-            self.steps_per_rad = steps_per_360 / (2.0 * constants::PI);
+            self.set_arc_steps(self.group_delta);
         }
+
+        let Some(step_count) = self.arc_step_count(angle.abs()) else {
+            return;
+        };
 
         let pt = path[j];
         let mut offset_vec = PointD::new(
@@ -712,7 +931,7 @@ impl ClipperOffset {
         );
 
         if j == k {
-            offset_vec = offset_vec.negate();
+            offset_vec.negate_in_place();
         }
         self.path_out.push(Point64 {
             x: (pt.x as f64 + offset_vec.x).round() as i64,
@@ -721,8 +940,7 @@ impl ClipperOffset {
             z: pt.z,
         });
 
-        let steps = (self.steps_per_rad * angle.abs()).ceil() as i32; // #448, #456
-        for _ in 1..steps {
+        for _ in 1..step_count {
             // ie 1 less than steps
             offset_vec = PointD::new(
                 offset_vec.x * self.step_cos - self.step_sin * offset_vec.y,
@@ -760,18 +978,38 @@ impl ClipperOffset {
         let cos_a = dot_product_two_vectors(self.norms[j], self.norms[k]);
         let sin_a = sin_a.clamp(-1.0, 1.0);
 
-        if let Some(ref cb) = self.delta_callback {
+        // a failed group is dropped, so its callback isn't asked again
+        if let Some(cb) = self
+            .delta_callback
+            .as_mut()
+            .filter(|_| self.error_code == 0)
+        {
             self.group_delta = cb(path, &self.norms, j, k);
             if self.groups[group_idx].is_reversed {
                 self.group_delta = -self.group_delta;
             }
+
+            // the error drops this group, and a zero delta takes the flat path below
+            self.group_delta = self.check_delta(self.group_delta).unwrap_or(0.0);
         }
         if self.group_delta.abs() <= FLOATING_POINT_TOLERANCE {
             self.path_out.push(path[j]);
             return;
         }
 
-        if cos_a > -0.999 && (sin_a * self.group_delta < 0.0) {
+        // A closed path loops at near reversals too, as no join type reliably cancels an
+        // over-shrunk tip's inverted copy. There its points give the turn, since at an exact
+        // reversal the normals' cross product can take either sign.
+        let concave = if cos_a > -0.999 {
+            sin_a * self.group_delta < 0.0
+        } else {
+            let next = if j + 1 == path.len() { 0 } else { j + 1 };
+            self.groups[group_idx].end_type == EndType::Polygon
+                && f64::from(cross_product_sign(path[k], path[j], path[next])) * self.group_delta
+                    < 0.0
+        };
+
+        if concave {
             // test for concavity first (#593)
             // Is concave.
             // By far the simplest way to construct concave joins, especially those
@@ -804,26 +1042,114 @@ impl ClipperOffset {
     }
 
     /// Offset a closed polygon.
-    /// Direct port from ClipperOffset::OffsetPolygon (clipper.offset.cpp line 372-378).
-    fn offset_polygon(&mut self, group_idx: usize, path: &Path64) {
+    /// Direct port from clipper.offset.cpp ClipperOffset::OffsetPolygon
+    fn offset_polygon(&mut self, group_idx: usize, path: &Path64, solution: &mut Paths64) {
         self.path_out.clear();
         let len = path.len();
         if len == 0 {
             return;
         }
-        let mut k = len - 1;
-        for j in 0..len {
-            self.offset_point(group_idx, path, j, k);
+        // as with concave_crossings, a corner made from the crossing keeps its vertex's z and
+        // skips the Z callback
+        let shrinking = self.groups[group_idx].outer_sign != 0
+            && self.delta < 0.0
+            && self.delta > -((1u64 << 44) as f64)
+            && self.delta_callback.is_none();
+
+        if (!self.concave_crossings && !shrinking) || len < 3 {
+            let mut k = len - 1;
+            for j in 0..len {
+                self.offset_point(group_idx, path, j, k);
+                k = j;
+            }
+        } else {
+            self.offset_polygon_crossings(group_idx, path);
+        }
+        let mut path_out = std::mem::take(&mut self.path_out);
+        // a reversed group's outers come out negative, but the solution's outers are always
+        // positive
+        if self.groups[group_idx].is_reversed {
+            path_out.reverse();
+        }
+        solution.push(path_out);
+    }
+
+    /// How far each edge must reach past vertex j for its join to become the
+    /// crossing, 0 if it can't. `limit` is the largest coordinate magnitude
+    /// allowed.
+    /// Port from clipper.offset.cpp ClipperOffset::OffsetPolygonCrossings
+    /// (its `reach` and `in_range` lambdas); unlike C++, a method
+    fn crossing_reach(&self, path: &Path64, j: usize, k: usize, limit: f64) -> f64 {
+        let sin_a = cross_product_two_vectors(self.norms[j], self.norms[k]);
+
+        let cos_a = dot_product_two_vectors(self.norms[j], self.norms[k]);
+
+        if sin_a * self.group_delta >= 0.0 || cos_a < 0.0 {
+            return 0.0;
+        }
+
+        // when shrinking, only where rounding can move a tip across the other offset edge.
+        // Rounding the crossing can still leave a sliver about a unit wide where a shape is
+        // shrunk past its width.
+        if !self.concave_crossings && self.group_delta.abs() * (1.0 - cos_a) >= 2.0 {
+            return 0.0;
+        }
+
+        let next = if j + 1 == path.len() { 0 } else { j + 1 };
+        let in_range = |pt: Point64| (pt.x as f64).abs() < limit && (pt.y as f64).abs() < limit;
+
+        if !in_range(path[k]) || !in_range(path[j]) || !in_range(path[next]) {
+            return 0.0;
+        }
+
+        (self.group_delta * sin_a).abs() + 1.0 // a unit for rounding
+    }
+
+    /// Offset a closed polygon, emitting a concave join as the point where its
+    /// offset edges cross when both edges are long enough.
+    /// Direct port from clipper.offset.cpp ClipperOffset::OffsetPolygonCrossings
+    fn offset_polygon_crossings(&mut self, group_idx: usize, path: &Path64) {
+        // Before rounding, both incident strips cover a concave join's loop, so dropping it
+        // leaves the region unchanged unless another path's offset winds there. The reach sums
+        // stop two dropped loops relying on one strip.
+        let n = path.len();
+
+        // beyond this a double can't place the crossing, or the sweep its edges, to within a unit
+        let limit = (1u64 << 52) as f64 - 2.0 * self.group_delta.abs();
+
+        let reach_first = self.crossing_reach(path, 0, n - 1, limit);
+        let mut reach_k = self.crossing_reach(path, n - 1, n - 2, limit);
+        let mut reach_j = reach_first;
+
+        let mut k = n - 1;
+        for j in 0..n {
+            let next = if j + 1 == n { 0 } else { j + 1 };
+            let reach_next = if next != 0 {
+                self.crossing_reach(path, next, j, limit)
+            } else {
+                reach_first
+            };
+
+            if reach_j > 0.0
+                && reach_k + reach_j <= distance_sqr(path[k], path[j]).sqrt()
+                && reach_j + reach_next <= distance_sqr(path[j], path[next]).sqrt()
+            {
+                let cos_a = dot_product_two_vectors(self.norms[j], self.norms[k]);
+                self.do_miter(path, j, k, cos_a);
+            } else {
+                self.offset_point(group_idx, path, j, k);
+            }
+
+            reach_k = reach_j;
+            reach_j = reach_next;
             k = j;
         }
-        let path_out = std::mem::take(&mut self.path_out);
-        self.solution.push(path_out);
     }
 
     /// Offset an open path with joined ends.
     /// Direct port from ClipperOffset::OffsetOpenJoined (clipper.offset.cpp line 380-393).
-    fn offset_open_joined(&mut self, group_idx: usize, path: &Path64) {
-        self.offset_polygon(group_idx, path);
+    fn offset_open_joined(&mut self, group_idx: usize, path: &Path64, solution: &mut Paths64) {
+        self.offset_polygon(group_idx, path, solution);
         let mut reverse_path = path.clone();
         reverse_path.reverse();
 
@@ -833,23 +1159,34 @@ impl ClipperOffset {
         self.norms.remove(0);
         negate_path(&mut self.norms);
 
-        self.offset_polygon(group_idx, &reverse_path);
+        self.offset_polygon(group_idx, &reverse_path, solution);
     }
 
     /// Offset an open path.
     /// Direct port from ClipperOffset::OffsetOpenPath (clipper.offset.cpp line 395-453).
-    fn offset_open_path(&mut self, group_idx: usize, path: &Path64) {
+    fn offset_open_path(
+        &mut self,
+        group_idx: usize,
+        path: &Path64,
+        end_type: EndType,
+        solution: &mut Paths64,
+    ) {
         self.path_out.clear();
 
         // Do the line start cap
-        if let Some(ref cb) = self.delta_callback {
+        if let Some(ref mut cb) = self.delta_callback {
             self.group_delta = cb(path, &self.norms, 0, 0);
         }
+
+        let Some(delta) = self.check_delta(self.group_delta) else {
+            return;
+        };
+        self.group_delta = delta;
 
         if self.group_delta.abs() <= FLOATING_POINT_TOLERANCE {
             self.path_out.push(path[0]);
         } else {
-            match self.end_type {
+            match end_type {
                 EndType::Butt => self.do_bevel(path, 0, 0),
                 EndType::Round => self.do_round(path, 0, 0, constants::PI),
                 _ => self.do_square(path, 0, 0),
@@ -871,14 +1208,23 @@ impl ClipperOffset {
         self.norms[0] = self.norms[high_i];
 
         // Do the line end cap
-        if let Some(ref cb) = self.delta_callback {
+        if let Some(cb) = self
+            .delta_callback
+            .as_mut()
+            .filter(|_| self.error_code == 0)
+        {
             self.group_delta = cb(path, &self.norms, high_i, high_i);
         }
+
+        let Some(delta) = self.check_delta(self.group_delta) else {
+            return;
+        };
+        self.group_delta = delta;
 
         if self.group_delta.abs() <= FLOATING_POINT_TOLERANCE {
             self.path_out.push(path[high_i]);
         } else {
-            match self.end_type {
+            match end_type {
                 EndType::Butt => self.do_bevel(path, high_i, high_i),
                 EndType::Round => self.do_round(path, high_i, high_i, constants::PI),
                 _ => self.do_square(path, high_i, high_i),
@@ -892,7 +1238,7 @@ impl ClipperOffset {
             k = j;
         }
         let path_out = std::mem::take(&mut self.path_out);
-        self.solution.push(path_out);
+        solution.push(path_out);
     }
 
     // ------------------------------------------------------------------
@@ -901,71 +1247,73 @@ impl ClipperOffset {
 
     /// Process a single group of paths.
     /// Direct port from ClipperOffset::DoGroupOffset (clipper.offset.cpp line 455-539).
-    fn do_group_offset(&mut self, group_idx: usize) {
+    fn do_group_offset(&mut self, group_idx: usize, solution: &mut Paths64) {
         let group_end_type = self.groups[group_idx].end_type;
         let group_join_type = self.groups[group_idx].join_type;
         let group_is_reversed = self.groups[group_idx].is_reversed;
-        let group_lowest = self.groups[group_idx].lowest_path_idx;
+        let group_outer_sign = self.groups[group_idx].outer_sign;
 
         if group_end_type == EndType::Polygon {
             // A straight path (2 points) can now also be 'polygon' offset
             // where the ends will be treated as (180 deg.) joins
-            if group_lowest.is_none() {
-                self.delta = self.delta.abs();
-            }
-            self.group_delta = if group_is_reversed {
-                -self.delta
-            } else {
+            let delta = if group_outer_sign != 0 {
                 self.delta
+            } else {
+                self.delta.abs()
             };
+            self.group_delta = if group_is_reversed { -delta } else { delta };
         } else {
             self.group_delta = self.delta.abs();
         }
 
-        let abs_delta = self.group_delta.abs();
         self.join_type = group_join_type;
-        self.end_type = group_end_type;
 
         if group_join_type == JoinType::Round || group_end_type == EndType::Round {
-            // Calculate the number of steps required to approximate a circle
-            let arc_tol = if self.arc_tolerance > FLOATING_POINT_TOLERANCE {
-                abs_delta.min(self.arc_tolerance)
-            } else {
-                abs_delta * ARC_CONST
-            };
-
-            let steps_per_360 =
-                (constants::PI / (1.0 - arc_tol / abs_delta).acos()).min(abs_delta * constants::PI);
-            self.step_sin = (2.0 * constants::PI / steps_per_360).sin();
-            self.step_cos = (2.0 * constants::PI / steps_per_360).cos();
-            if self.group_delta < 0.0 {
-                self.step_sin = -self.step_sin;
-            }
-            self.steps_per_rad = steps_per_360 / (2.0 * constants::PI);
+            self.set_arc_steps(self.group_delta);
         }
+
+        self.concave_crossings =
+            self.concave_crossings && self.steps_per_rad * constants::PI >= 2.0;
 
         // Iterate over paths in the group
         let paths_count = self.groups[group_idx].paths_in.len();
         for path_idx in 0..paths_count {
+            // a failed group is dropped, so its other paths aren't worth offsetting
+            if self.error_code != 0 {
+                return;
+            }
+
+            if self.groups[group_idx].is_stray(path_idx) {
+                continue;
+            }
             let path = self.groups[group_idx].paths_in[path_idx].clone();
             let path_len = path.len();
             self.path_out.clear();
+            self.build_normals(&path);
 
             if path_len == 1 {
                 // Single point
-                if self.delta_callback.is_some() {
-                    let cb_result = if let Some(ref cb) = self.delta_callback {
-                        cb(&path, &self.norms, 0, 0)
-                    } else {
-                        0.0
+                let mut point_delta = if group_end_type == EndType::Polygon {
+                    self.delta
+                } else {
+                    self.delta.abs()
+                };
+                if let Some(ref mut cb) = self.delta_callback {
+                    let wanted = cb(&path, &self.norms, 0, 0);
+                    let Some(checked) = self.check_delta(wanted) else {
+                        return;
                     };
-                    self.group_delta = cb_result;
-                    if group_is_reversed {
-                        self.group_delta = -self.group_delta;
-                    }
+                    point_delta = checked;
+                    self.group_delta = if group_is_reversed {
+                        -point_delta
+                    } else {
+                        point_delta
+                    };
                 }
 
-                if self.group_delta < 1.0 {
+                // a point can only grow, so the caller's delta decides and not the group's
+                // orientation
+                if point_delta < 1.0 {
                     continue;
                 }
                 let pt = path[0];
@@ -973,13 +1321,56 @@ impl ClipperOffset {
 
                 // Single vertex: build a circle or square
                 if group_join_type == JoinType::Round {
+                    // do_round may have left the arc steps of another path's delta
+                    if self.delta_callback.is_some() {
+                        self.set_arc_steps(self.group_delta);
+                    }
+
                     let radius = abs_delta_local;
-                    let steps = if self.steps_per_rad > 0.0 {
-                        (self.steps_per_rad * 2.0 * constants::PI).ceil() as usize
-                    } else {
-                        0
+
+                    // a point's circle is held to the limit do_round sets for an arc
+                    let mut steps = (self.steps_per_rad * (2.0 * constants::PI)).ceil(); // #617
+
+                    // clamping caps the circle, and Ellipse's own count for 2 steps or fewer,
+                    // as it does an arc
+                    if self.clamp_to_range {
+                        let wanted = if steps > 2.0 {
+                            steps
+                        } else {
+                            constants::PI * radius.sqrt()
+                        };
+                        steps = if CLAMPED_STEPS_PER_360 < wanted {
+                            CLAMPED_STEPS_PER_360
+                        } else {
+                            wanted
+                        };
+                    }
+
+                    let Some(steps) = self.check_step_count(steps) else {
+                        return;
                     };
-                    self.path_out = ellipse_point64(pt, radius, radius, steps);
+
+                    self.path_out = ellipse_point64(pt, radius, radius, steps as usize);
+
+                    // an ellipse is empty for a circle with too many steps to build, or one
+                    // reaching past MAX_COORD
+                    if self.path_out.is_empty() {
+                        if !self.clamp_to_range {
+                            self.error_code |= errors::RANGE_ERROR_I;
+                            return;
+                        }
+
+                        // each coordinate rounds as Ellipse's would for a centre within 2^53,
+                        // and beyond it the origin's rounded circle is translated in int64, so
+                        // a centre near MAX_COORD keeps its precision
+                        let origin = PointD::new(0.0, 0.0);
+                        self.path_out = ellipse_point_d(origin, radius, radius, steps as usize)
+                            .iter()
+                            .map(|p| {
+                                Point64::new(saturated_sum(pt.x, p.x), saturated_sum(pt.y, p.y))
+                            })
+                            .collect();
+                    }
                     #[cfg(feature = "using_z")]
                     for p in self.path_out.iter_mut() {
                         p.z = pt.z;
@@ -995,25 +1386,36 @@ impl ClipperOffset {
                 }
 
                 let path_out = std::mem::take(&mut self.path_out);
-                self.solution.push(path_out);
+                solution.push(path_out);
                 continue;
             } // end of offsetting a single point
 
-            if path_len == 2 && group_end_type == EndType::Joined {
-                self.end_type = if group_join_type == JoinType::Round {
+            let mut end_type = group_end_type;
+
+            if path_len == 2 && end_type == EndType::Joined {
+                end_type = if group_join_type == JoinType::Round {
                     EndType::Round
                 } else {
                     EndType::Square
                 };
             }
 
-            self.build_normals(&path);
-            if self.end_type == EndType::Polygon {
-                self.offset_polygon(group_idx, &path);
-            } else if self.end_type == EndType::Joined {
-                self.offset_open_joined(group_idx, &path);
+            if end_type == EndType::Polygon {
+                // a path without area can only grow, so a negative delta erodes it to nothing
+                let flat = is_flat(&path);
+                if flat && self.delta_callback.is_none() && self.delta < 0.0 {
+                    continue;
+                }
+                self.offset_polygon(group_idx, &path, solution);
+                // a callback can grow some vertices and erode others, so keep only what grew,
+                // unless the group failed
+                if flat && self.delta_callback.is_some() && self.error_code == 0 {
+                    self.keep_grown_regions(solution);
+                }
+            } else if end_type == EndType::Joined {
+                self.offset_open_joined(group_idx, &path, solution);
             } else {
-                self.offset_open_path(group_idx, &path);
+                self.offset_open_path(group_idx, &path, end_type, solution);
             }
         }
     }

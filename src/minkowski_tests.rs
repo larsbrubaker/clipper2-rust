@@ -764,3 +764,46 @@ fn test_minkowski_internal_axis_aligned_squares_produce_degenerate_quads() {
     assert!((outer_area - 14400.0).abs() < 100.0);
     assert!((hole_area - 6400.0).abs() < 100.0);
 }
+
+// ============================================================================
+// Scale 10^decimal_places as C++ pow(10, decimalPlaces): for -23, powi(-23) is one ULP above
+// pow, which rounds 5e22 * scale = 0.49999999999999994 up to 0.5 and so to 1.
+// Expected bits from C++ 733d8da MinkowskiSum/MinkowskiDiff (f23.cpp).
+// ============================================================================
+
+fn bits_paths(paths: &PathsD) -> Vec<Vec<(u64, u64)>> {
+    paths
+        .iter()
+        .map(|p| p.iter().map(|q| (q.x.to_bits(), q.y.to_bits())).collect())
+        .collect()
+}
+
+#[test]
+fn test_minkowski_d_negative_decimal_places_empty_like_cpp() {
+    let pattern = crate::make_path_d(&[0.0, 0.0, 5e22, 0.0, 0.0, 5e22]);
+    let path = crate::make_path_d(&[0.0, 0.0, 2e23, 0.0]);
+    assert!(minkowski_sum_d(&pattern, &path, false, -23).is_empty());
+    assert!(minkowski_diff_d(&pattern, &path, false, -23).is_empty());
+}
+
+#[test]
+fn test_minkowski_d_negative_decimal_places_rescale_like_cpp() {
+    let pattern = crate::make_path_d(&[0.0, 0.0, 1e23, 0.0, 0.0, 1e23]);
+    let path = crate::make_path_d(&[0.0, 0.0, 2e23, 0.0]);
+    let (one, two, half) = (0x44c52d02c7e14af7, 0x44cfc3842bd1f072, 0x44b52d02c7e14af7);
+    let neg = |b: u64| b | (1 << 63);
+    assert_eq!(
+        bits_paths(&minkowski_sum_d(&pattern, &path, false, -23)),
+        vec![vec![(one, 0), (two, 0), (one, half), (0, half), (0, 0)]]
+    );
+    assert_eq!(
+        bits_paths(&minkowski_diff_d(&pattern, &path, false, -23)),
+        vec![vec![
+            (one, neg(half)),
+            (one, 0),
+            (0, 0),
+            (neg(half), 0),
+            (0, neg(half))
+        ]]
+    );
+}

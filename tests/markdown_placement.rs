@@ -6,6 +6,8 @@
 //   - `README.md` and `CLAUDE.md` at the repository root;
 //   - `HOW_WE_PORTED_CLIPPER2.md` at the root: a public story about how the
 //     port was made, kept by choice, not documentation of the code;
+//   - `MIGRATION_NOTES.md` at the root: how to move from one crate release to
+//     the next (breaking changes, output changes), kept by choice;
 //   - license and notice files (`LICENSE.md`, `NOTICE.md`,
 //     `THIRD_PARTY_NOTICES.md`, ...) anywhere;
 //   - anything under `.claude/` or `.cursor/` (agent instructions);
@@ -72,7 +74,7 @@ fn placement(path: &str) -> Placement {
     };
     let allowed = matches!(
         path,
-        "README.md" | "CLAUDE.md" | "HOW_WE_PORTED_CLIPPER2.md"
+        "README.md" | "CLAUDE.md" | "HOW_WE_PORTED_CLIPPER2.md" | "MIGRATION_NOTES.md"
     ) || is_license_or_notice(path)
         || under(".claude/")
         || under(".cursor/")
@@ -228,6 +230,7 @@ fn markdown_placement_allows_the_listed_places() {
         "README.md",
         "CLAUDE.md",
         "HOW_WE_PORTED_CLIPPER2.md",
+        "MIGRATION_NOTES.md",
         "LICENSE.md",
         "THIRD_PARTY_NOTICES.md",
         "demo/wasm/LICENSE.md",

@@ -675,3 +675,59 @@ fn test_check_polytree_fully_contains_children_empty() {
     let tree = PolyTree64::new();
     assert!(check_polytree_fully_contains_children(&tree));
 }
+
+// ---------------------------------------------------------------------------
+// SimplifyPath with unordered (NaN) distances: C++ clipper.h SimplifyPath continues its scan
+// only while distSqr > epsSqr, so a NaN distance ends the scan and that vertex is considered.
+// Expected bits from C++ 733d8da SimplifyPath (f23.cpp).
+// ---------------------------------------------------------------------------
+
+fn bits_path(path: &PathD) -> Vec<(u64, u64)> {
+    path.iter()
+        .map(|p| (p.x.to_bits(), p.y.to_bits()))
+        .collect()
+}
+
+#[test]
+fn test_simplify_path_d_underflowing_distances_match_cpp() {
+    // squared differences of 1e-200 underflow to 0, so a distance is 0/0
+    let s = 1e-200;
+    let path: PathD = vec![
+        Point::new(0.0, 0.0),
+        Point::new(s, 0.0),
+        Point::new(s, s),
+        Point::new(0.0, s),
+    ];
+    let s_bits = s.to_bits();
+    assert_eq!(s_bits, 0x16687e92154ef7ac);
+    assert_eq!(
+        bits_path(&simplify_path(&path, 0.0, false)),
+        vec![(0, 0), (0, s_bits)]
+    );
+    assert_eq!(
+        bits_path(&simplify_path(&path, 0.0, true)),
+        vec![(s_bits, s_bits), (0, s_bits)]
+    );
+}
+
+#[test]
+fn test_simplify_path_d_overflowing_distances_match_cpp() {
+    // products of 1e200 differences overflow, so a distance is inf - inf or inf / inf
+    let path: PathD = vec![
+        Point::new(0.0, 0.0),
+        Point::new(1e200, 0.0),
+        Point::new(1e200, 1e200),
+        Point::new(0.0, 1e200),
+        Point::new(-1e200, 1e200),
+    ];
+    let (p, n) = (0x6974e718d7d7625a, 0xe974e718d7d7625a);
+    assert_eq!(1e200f64.to_bits(), p);
+    assert_eq!(
+        bits_path(&simplify_path(&path, 0.0, false)),
+        vec![(0, 0), (n, p)]
+    );
+    assert_eq!(
+        bits_path(&simplify_path(&path, 0.0, true)),
+        vec![(0, p), (n, p)]
+    );
+}

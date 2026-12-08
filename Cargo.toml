@@ -3,7 +3,7 @@ members = [".", "demo/wasm"]
 
 [package]
 name = "clipper2-rust"
-version = "1.3.0"
+version = "3.0.0"
 edition = "2021"
 rust-version = "1.77"
 authors = ["Lars Brubaker <larsbrubaker@matterhackers.com>"]
@@ -40,9 +40,37 @@ geo-types = { version = "0.7", optional = true }
 # Testing framework
 criterion = "0.5"
 rand = "0.8"
+# Heap counts for the six allocation tests (the harness = false [[test]] targets below)
+dhat = "0.3.3"
 
 [[bench]]
 name = "clipper_bench"
+harness = false
+
+# dhat's counts cover every thread, and libtest's main thread allocates while a
+# test runs, so the dhat tests run from main with no test harness.
+[[test]]
+name = "test_arena_growth_allocs"
+harness = false
+
+[[test]]
+name = "test_clipper_reuse_allocs"
+harness = false
+
+[[test]]
+name = "test_offset_encloser_allocs"
+harness = false
+
+[[test]]
+name = "test_offset_open_allocs"
+harness = false
+
+[[test]]
+name = "test_offset_unwind"
+harness = false
+
+[[test]]
+name = "test_wrapper_peak_allocs"
 harness = false
 
 # The using_z example calls z-only APIs, so it must not compile in default builds.
