@@ -1,6 +1,6 @@
 // Output parity with upstream C++ Clipper2, case by case.
 //
-// `tests/data/cpp_parity/<name>.txt` holds seeded cases and `<name>.expected` holds, for
+// `tests/data/cpp_parity/<name>.txt` holds cases and `<name>.expected` holds, for
 // each case, the FNV-1a hash of the canonical text of what the C++ library returned
 // (upstream commit 733d8da, Clang, arm64). This test runs every case through the crate,
 // builds the same canonical text and compares the hashes, so any change in an output
@@ -14,6 +14,8 @@
 //   c  PolyTree64, ClipperD and PolyTreeD, precision 2..4
 //   d  InflatePaths, 64 and D: every join and end type, both delta signs
 //   e  RectClip, RectClipLines, SimplifyPaths, MinkowskiSum, MinkowskiDiff
+//   f  rings split off one another where they touch along a horizontal, nested or
+//      chained up to 3,000 deep, as PolyTree64, PolyTreeD and paths
 //
 // The canonical text is: the paths in the order returned, closed (C) and open (O)
 // apart, points as decimal i64 or as the hex bit pattern of each f64; a PolyTree as a
@@ -254,6 +256,26 @@ fn run(c: &Case) -> String {
     o
 }
 
+/// The G lines of a case stand for its closed subjects (see gen_cases.py)
+fn expand_repeats(c: &mut Case) {
+    let (repeats, mut paths): (Vec<_>, Vec<_>) = std::mem::take(&mut c.paths)
+        .into_iter()
+        .partition(|(tag, _)| *tag == 'G');
+    let rects: Vec<Vec<i64>> = repeats
+        .iter()
+        .map(|(_, v)| v.iter().map(|n| n.parse().unwrap()).collect())
+        .collect();
+    for k in 0..rects.first().map_or(0, |r| r[0]) {
+        for r in &rects {
+            let (x0, x1) = (r[1] + k * r[5], r[2] + k * r[6]);
+            let (y0, y1) = (r[3] + k * r[7], r[4] + k * r[8]);
+            let rect = [x0, y0, x1, y0, x1, y1, x0, y1];
+            paths.push(('S', rect.iter().map(i64::to_string).collect()));
+        }
+    }
+    c.paths = paths;
+}
+
 fn parse_cases(text: &str) -> Vec<Case> {
     let mut cases = Vec::new();
     let mut c = Case::default();
@@ -270,6 +292,7 @@ fn parse_cases(text: &str) -> Vec<Case> {
                 paths: Vec::new(),
             };
         } else if line == "E" {
+            expand_repeats(&mut c);
             cases.push(std::mem::take(&mut c));
         } else {
             let mut it = line.split_whitespace();
@@ -357,4 +380,16 @@ fn inflate_paths_match_cpp() {
 #[test]
 fn rectclip_simplify_and_minkowski_match_cpp() {
     check_category('e');
+}
+
+/// The deepest cases nest and chain 1,200 to 3,000 rings. A call per ring, as C++ makes,
+/// takes several times this stack; the crate takes none per ring
+#[test]
+fn deep_nesting_matches_cpp_on_a_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| check_category('f'))
+        .unwrap()
+        .join()
+        .unwrap();
 }

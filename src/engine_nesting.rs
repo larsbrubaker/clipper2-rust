@@ -3,6 +3,13 @@
 //!
 //! Port from clipper.engine.cpp; unlike C++, a child module of engine.rs, to keep
 //! that file within its length limit.
+//!
+//! Unlike C++, nothing here calls itself. C++'s CheckSplitOwner calls itself for a
+//! split's own splits, and RecursiveCheckOwners calls itself (directly and through
+//! CheckSweepOwner) for a ring's owner. Input decides how deep both go: rings that split
+//! off rings, or lie inside rings, as many times over as it has rings. A stack overflow
+//! can't be caught, so here the work left waiting is kept in [`ClipperBase`]'s
+//! `split_searches` and `rings_placing`, and it is done in the same order as C++ does it.
 
 use super::{ClipperBase, OutPt, SweepBand, VertexFlags};
 use crate::core::{get_bounds, Path64, Point64, PointInPolygonResult};
@@ -11,6 +18,67 @@ use crate::engine_fns::{
 };
 use crate::engine_public::PolyTree64;
 use crate::stripe_index::path2_contains_path1_indexed;
+
+/// A search of one ring's split list by [`ClipperBase::check_split_owner`], left waiting
+/// while the list of one of its splits is searched
+pub(super) struct SplitSearch {
+    /// the ring whose splits these are
+    list_of: usize,
+    /// the next split of the list to look at
+    next: usize,
+    searching: ListOf,
+}
+
+/// The split whose own list a [`SplitSearch`] waits for
+enum ListOf {
+    /// a split with no points left, which is not then tested as an owner itself
+    Emptied(usize),
+    /// a split with points (after `get_real_outrec`)
+    Split(usize),
+}
+
+/// A ring [`ClipperBase::recursive_check_owners_into`] is placing in the tree, with what
+/// C++ keeps in RecursiveCheckOwners' local variables
+pub(super) struct Placing {
+    outrec_idx: usize,
+    step: PlacingStep,
+    sweep_owner: Option<usize>,
+    sweep_chain: bool,
+    chain_end: Option<usize>,
+}
+
+/// Where a [`Placing`] stands. A ring's owner must be in the tree before the ring is, so
+/// the last two are where it resumes once such a ring has been placed
+#[derive(PartialEq)]
+enum PlacingStep {
+    FindOwner,
+    /// the ring's owner is in the tree
+    OwnerPlaced,
+    /// so is the owner that [`ClipperBase::check_sweep_owner`] gave it
+    SweepOwnerPlaced,
+}
+
+impl Placing {
+    fn new(outrec_idx: usize) -> Self {
+        Self {
+            outrec_idx,
+            step: PlacingStep::FindOwner,
+            sweep_owner: None,
+            sweep_chain: false,
+            chain_end: None,
+        }
+    }
+}
+
+/// What [`ClipperBase::check_sweep_owner`] finds
+enum SweepNesting {
+    /// nothing the sweep's record can settle
+    Unsettled,
+    /// the ring nests as the sweep has it
+    AsSweep,
+    /// it does, inside this ring, which has yet to be placed in the tree
+    AsSweepIn(usize),
+}
 
 /// A vertex near the boundary can change sides after rounding
 /// Direct port from clipper.engine.cpp HasVertexClearlyOn
@@ -72,53 +140,110 @@ impl ClipperBase {
     }
 
     /// Check if a split outrec in `splits_owner`'s splits should own this outrec
-    /// Direct port from clipper.engine.cpp CheckSplitOwner (line 2941)
+    /// Port from clipper.engine.cpp CheckSplitOwner; unlike C++, which calls itself for
+    /// each split's own list, it leaves the list it is in waiting in `split_searches`
     fn check_split_owner(
         &mut self,
         outrec_idx: usize,
         splits_owner: usize,
         skip_owner: Option<usize>,
     ) -> bool {
-        // nb: index the list on every pass, as CheckBounds below can append to it (#1029)
-        let mut idx = 0;
-        while let Some(split_idx) = self.outrec_list[splits_owner]
-            .splits
-            .as_ref()
-            .and_then(|splits| splits.get(idx).copied())
-        {
-            idx += 1;
-            if self.outrec_list[split_idx].pts().is_none()
-                && self.outrec_list[split_idx].splits.is_some()
-            {
-                if self.outrec_list[split_idx].recursive_split() == Some(outrec_idx) {
-                    continue;
-                }
-                // emptied OutRecs can reference each other
-                self.outrec_list[split_idx].set_recursive_split(Some(outrec_idx));
+        let mut waiting = std::mem::take(&mut self.split_searches);
+        let found = self.search_splits(outrec_idx, splits_owner, skip_owner, &mut waiting);
+        waiting.clear();
+        self.split_searches = waiting;
+        found
+    }
 
-                if self.check_split_owner(outrec_idx, split_idx, skip_owner) {
-                    return true; // #942
+    /// [`Self::check_split_owner`], with the searches left waiting in `waiting`
+    fn search_splits(
+        &mut self,
+        outrec_idx: usize,
+        splits_owner: usize,
+        skip_owner: Option<usize>,
+        waiting: &mut Vec<SplitSearch>,
+    ) -> bool {
+        let mut list_of = splits_owner;
+        let mut next = 0;
+        // the split whose own list has just been searched without finding an owner
+        let mut searched: Option<ListOf> = None;
+
+        loop {
+            let split = match searched.take() {
+                Some(ListOf::Split(split)) => split,
+                searched_emptied => {
+                    let split_idx = match searched_emptied {
+                        Some(ListOf::Emptied(split_idx)) => split_idx,
+                        _ => {
+                            // nb: index the list on every pass, as CheckBounds below can
+                            // append to it (#1029)
+                            let Some(split_idx) = self.outrec_list[list_of]
+                                .splits
+                                .as_ref()
+                                .and_then(|splits| splits.get(next).copied())
+                            else {
+                                // no owner in this list: back to the list that led to it
+                                let Some(search) = waiting.pop() else {
+                                    return false;
+                                };
+                                list_of = search.list_of;
+                                next = search.next;
+                                searched = Some(search.searching);
+                                continue;
+                            };
+                            next += 1;
+
+                            if self.outrec_list[split_idx].pts().is_none()
+                                && self.outrec_list[split_idx].splits.is_some()
+                            {
+                                if self.outrec_list[split_idx].recursive_split() == Some(outrec_idx)
+                                {
+                                    continue;
+                                }
+                                // emptied OutRecs can reference each other
+                                self.outrec_list[split_idx].set_recursive_split(Some(outrec_idx));
+
+                                // an owner found in the split's list ends the search (#942)
+                                waiting.push(SplitSearch {
+                                    list_of,
+                                    next,
+                                    searching: ListOf::Emptied(split_idx),
+                                });
+                                list_of = split_idx;
+                                next = 0;
+                                continue;
+                            }
+                            split_idx
+                        }
+                    };
+
+                    let disposed = self.outrec_list[split_idx].is_disposed;
+                    let real_split = get_real_outrec(&self.outrec_list, split_idx);
+                    let split = match real_split {
+                        // a disposed split leads on to its source's owner, which is no
+                        // piece of the source
+                        Some(s) if s != outrec_idx && !(disposed && Some(s) == skip_owner) => s,
+                        _ => continue,
+                    };
+
+                    if self.outrec_list[split].recursive_split() == Some(outrec_idx) {
+                        continue;
+                    }
+                    self.outrec_list[split].set_recursive_split(Some(outrec_idx));
+
+                    if self.outrec_list[split].splits.is_some() {
+                        waiting.push(SplitSearch {
+                            list_of,
+                            next,
+                            searching: ListOf::Split(split),
+                        });
+                        list_of = split;
+                        next = 0;
+                        continue;
+                    }
+                    split
                 }
-            }
-            let disposed = self.outrec_list[split_idx].is_disposed;
-            let real_split = get_real_outrec(&self.outrec_list, split_idx);
-            let split = match real_split {
-                // a disposed split leads on to its source's owner, which is no piece of the
-                // source
-                Some(s) if s != outrec_idx && !(disposed && Some(s) == skip_owner) => s,
-                _ => continue,
             };
-
-            if self.outrec_list[split].recursive_split() == Some(outrec_idx) {
-                continue;
-            }
-            self.outrec_list[split].set_recursive_split(Some(outrec_idx));
-
-            if self.outrec_list[split].splits.is_some()
-                && self.check_split_owner(outrec_idx, split, skip_owner)
-            {
-                return true;
-            }
 
             if !self.check_bounds(split) {
                 continue;
@@ -147,7 +272,6 @@ impl ClipperBase {
             self.outrec_list[outrec_idx].set_owner(Some(split));
             return true;
         }
-        false
     }
 
     /// Recursively check and set owners for polytree building
@@ -159,108 +283,151 @@ impl ClipperBase {
     }
 
     /// [`Self::recursive_check_owners`] for either kind of tree
-    /// Port from clipper.engine.cpp RecursiveCheckOwners; unlike C++, which
+    /// Port from clipper.engine.cpp RecursiveCheckOwners. Unlike C++, which
     /// calls the virtual PolyPath::AddChild, `add_child(parent, path)` adds the
     /// node to the destination tree and returns its index. The ring records
-    /// whether that node is a hole, having no tree to ask
+    /// whether that node is a hole, having no tree to ask. And unlike C++, which
+    /// calls itself for a ring's owner, it leaves the ring waiting in `rings_placing`
     pub(crate) fn recursive_check_owners_into(
         &mut self,
         outrec_idx: usize,
         add_child: &mut dyn FnMut(usize, &Path64) -> usize,
     ) {
-        if self.outrec_list[outrec_idx].polypath.is_some()
-            || self.outrec_list[outrec_idx].bounds.is_empty()
-        {
-            return;
-        }
+        let mut waiting = std::mem::take(&mut self.rings_placing);
+        let mut ring = Placing::new(outrec_idx);
 
-        let mut sweep_owner = if self.outrec_list[outrec_idx].is_sweep_ring {
-            self.outrec_list[outrec_idx].owner()
-        } else {
-            None
-        };
-        while let Some(s) = sweep_owner.filter(|&s| self.outrec_list[s].is_joined) {
-            sweep_owner = self.outrec_list[s].owner();
-        }
-
-        let mut sweep_chain = self.outrec_list[outrec_idx].is_sweep_ring;
-        let mut chain_end = None;
-
-        // a disposed split leads past its source to the source's owner, which the search then
-        // skips. Once the ring lies in an owner's bounds but not inside it, they may overlap by
-        // under a unit, and from there a disposed split counts as before
-        let mut skip_disposed = true;
-
-        // a twist's owner was checked when it was kept, and its corners on the owner's boundary
-        // leave containment ambiguous
-        while let Some(owner) = self.outrec_list[outrec_idx]
-            .owner()
-            .filter(|_| !self.outrec_list[outrec_idx].is_twist)
-        {
-            if self.outrec_list[owner].splits.is_some() {
-                let skip_owner = self.outrec_list[owner]
-                    .owner()
-                    .filter(|_| skip_disposed)
-                    .and_then(|o| get_real_outrec(&self.outrec_list, o));
-                if self.check_split_owner(outrec_idx, owner, skip_owner) {
-                    break;
-                }
+        loop {
+            if let Some(owner) = self.place_in_tree(&mut ring, add_child) {
+                waiting.push(ring);
+                ring = Placing::new(owner);
+            } else if let Some(inner) = waiting.pop() {
+                ring = inner;
+            } else {
+                break;
             }
-            if self.outrec_list[owner].pts().is_some() && self.check_bounds(owner) {
-                let or_bounds = self.outrec_list[outrec_idx].bounds;
-                if self.outrec_list[owner].bounds.contains_rect(&or_bounds) {
-                    let or_pts = self.outrec_list[outrec_idx].pts().unwrap();
-                    if path2_contains_path1_indexed(
-                        or_pts,
-                        &mut self.outrec_list[owner],
-                        &self.outpt_arena,
-                        self.pip_index_threshold,
-                    ) {
-                        chain_end = Some(owner);
+        }
+
+        self.rings_placing = waiting;
+    }
+
+    /// Take `ring` as far as RecursiveCheckOwners goes before it calls itself: either
+    /// into the tree (`None`), or to a ring that must be placed first, after which
+    /// calling this again carries on from there
+    fn place_in_tree(
+        &mut self,
+        ring: &mut Placing,
+        add_child: &mut dyn FnMut(usize, &Path64) -> usize,
+    ) -> Option<usize> {
+        let outrec_idx = ring.outrec_idx;
+
+        if ring.step == PlacingStep::FindOwner {
+            if self.outrec_list[outrec_idx].polypath.is_some()
+                || self.outrec_list[outrec_idx].bounds.is_empty()
+            {
+                return None;
+            }
+
+            ring.sweep_owner = if self.outrec_list[outrec_idx].is_sweep_ring {
+                self.outrec_list[outrec_idx].owner()
+            } else {
+                None
+            };
+            while let Some(s) = ring.sweep_owner.filter(|&s| self.outrec_list[s].is_joined) {
+                ring.sweep_owner = self.outrec_list[s].owner();
+            }
+
+            ring.sweep_chain = self.outrec_list[outrec_idx].is_sweep_ring;
+            ring.chain_end = None;
+
+            // a disposed split leads past its source to the source's owner, which the search
+            // then skips. Once the ring lies in an owner's bounds but not inside it, they may
+            // overlap by under a unit, and from there a disposed split counts as before
+            let mut skip_disposed = true;
+
+            // a twist's owner was checked when it was kept, and its corners on the owner's
+            // boundary leave containment ambiguous
+            while let Some(owner) = self.outrec_list[outrec_idx]
+                .owner()
+                .filter(|_| !self.outrec_list[outrec_idx].is_twist)
+            {
+                if self.outrec_list[owner].splits.is_some() {
+                    let skip_owner = self.outrec_list[owner]
+                        .owner()
+                        .filter(|_| skip_disposed)
+                        .and_then(|o| get_real_outrec(&self.outrec_list, o));
+                    if self.check_split_owner(outrec_idx, owner, skip_owner) {
                         break;
                     }
-                    skip_disposed = false;
+                }
+                if self.outrec_list[owner].pts().is_some() && self.check_bounds(owner) {
+                    let or_bounds = self.outrec_list[outrec_idx].bounds;
+                    if self.outrec_list[owner].bounds.contains_rect(&or_bounds) {
+                        let or_pts = self.outrec_list[outrec_idx].pts().unwrap();
+                        if path2_contains_path1_indexed(
+                            or_pts,
+                            &mut self.outrec_list[owner],
+                            &self.outpt_arena,
+                            self.pip_index_threshold,
+                        ) {
+                            ring.chain_end = Some(owner);
+                            break;
+                        }
+                        skip_disposed = false;
+                    }
+                }
+                ring.sweep_chain = ring.sweep_chain && self.is_sweep_sibling(owner, outrec_idx);
+                let new_owner = self.outrec_list[owner].owner();
+                self.outrec_list[outrec_idx].set_owner(new_owner);
+            }
+
+            ring.step = PlacingStep::OwnerPlaced;
+            if let Some(owner) = self.outrec_list[outrec_idx].owner() {
+                if self.outrec_list[owner].polypath.is_none() {
+                    return Some(owner);
                 }
             }
-            sweep_chain = sweep_chain && self.is_sweep_sibling(owner, outrec_idx);
-            let new_owner = self.outrec_list[owner].owner();
-            self.outrec_list[outrec_idx].set_owner(new_owner);
         }
 
-        if let Some(owner) = self.outrec_list[outrec_idx].owner() {
-            if self.outrec_list[owner].polypath.is_none() {
-                self.recursive_check_owners_into(owner, add_child);
-            }
-        }
+        if ring.step == PlacingStep::OwnerPlaced {
+            // the chain ends at the root or inside a ring of the other type, as the sweep has
+            // it if that ring nests so
+            let owner = self.outrec_list[outrec_idx].owner();
+            let is_outer = self.outrec_list[outrec_idx].is_sweep_outer;
+            let nests_as_sweep = ring.sweep_chain
+                && match owner {
+                    None => true,
+                    Some(owner) => {
+                        let end = &self.outrec_list[owner];
+                        ring.chain_end == Some(owner)
+                            && end.is_sweep_ring
+                            && end.is_sweep_outer != is_outer
+                            && end.nests_as_sweep
+                    }
+                };
+            self.outrec_list[outrec_idx].nests_as_sweep = nests_as_sweep;
 
-        // the chain ends at the root or inside a ring of the other type, as the sweep has it if
-        // that ring nests so
-        let owner = self.outrec_list[outrec_idx].owner();
-        let is_outer = self.outrec_list[outrec_idx].is_sweep_outer;
-        let nests_as_sweep = sweep_chain
-            && match owner {
-                None => true,
-                Some(owner) => {
-                    let end = &self.outrec_list[owner];
-                    chain_end == Some(owner)
-                        && end.is_sweep_ring
-                        && end.is_sweep_outer != is_outer
-                        && end.nests_as_sweep
+            // past same-type siblings, the ring the climb accepts is the one the sweep puts
+            // the ring beside
+            if let Some(end) = ring.chain_end.filter(|_| ring.sweep_chain) {
+                let end_ring = &self.outrec_list[end];
+                if end_ring.is_sweep_ring && end_ring.is_sweep_outer == is_outer {
+                    ring.sweep_owner = Some(end);
                 }
-            };
-        self.outrec_list[outrec_idx].nests_as_sweep = nests_as_sweep;
-
-        // past same-type siblings, the ring the climb accepts is the one the sweep puts the ring
-        // beside
-        if let Some(end) = chain_end.filter(|_| sweep_chain) {
-            let ring = &self.outrec_list[end];
-            if ring.is_sweep_ring && ring.is_sweep_outer == is_outer {
-                sweep_owner = Some(end);
             }
-        }
 
-        if let Some(sweep_owner) = sweep_owner {
-            self.check_sweep_owner(outrec_idx, sweep_owner, add_child);
+            if let Some(sweep_owner) = ring.sweep_owner {
+                match self.check_sweep_owner(outrec_idx, sweep_owner) {
+                    SweepNesting::Unsettled => {}
+                    SweepNesting::AsSweep => self.outrec_list[outrec_idx].nests_as_sweep = true,
+                    SweepNesting::AsSweepIn(owner) => {
+                        ring.step = PlacingStep::SweepOwnerPlaced;
+                        return Some(owner);
+                    }
+                }
+            }
+        } else {
+            // PlacingStep::SweepOwnerPlaced
+            self.outrec_list[outrec_idx].nests_as_sweep = true;
         }
 
         let parent = self.outrec_list[outrec_idx]
@@ -271,6 +438,7 @@ impl ClipperBase {
         let pp = add_child(parent_pp.unwrap_or(0), &self.outrec_list[outrec_idx].path);
         self.outrec_list[outrec_idx].polypath = Some(pp);
         self.outrec_list[outrec_idx].polypath_is_hole = is_hole;
+        None
     }
 
     /// Beyond 2^44 the sweep's rounding has nested rings where they don't lie.
@@ -346,17 +514,13 @@ impl ClipperBase {
     /// At a ring's close the region right of the previous hot edge is the ring's
     /// exterior, which settles containment exactly where vertex tests can't, as
     /// when the rings overlap by under a unit (#15)
-    /// Port from clipper.engine.cpp ClipperBase::CheckSweepOwner; unlike C++,
-    /// `add_child` stands in for the PolyPath, and it leaves the owner alone if
-    /// either ring has no points, which C++ assumes they have
-    fn check_sweep_owner(
-        &mut self,
-        outrec_idx: usize,
-        sweep_owner: usize,
-        add_child: &mut dyn FnMut(usize, &Path64) -> usize,
-    ) {
+    /// Port from clipper.engine.cpp ClipperBase::CheckSweepOwner. Unlike C++, it
+    /// leaves the owner alone if either ring has no points, which C++ assumes they
+    /// have. And where C++ calls RecursiveCheckOwners for the owner it gives the
+    /// ring and then sets the ring's `nests_as_sweep`, it leaves both to its caller
+    fn check_sweep_owner(&mut self, outrec_idx: usize, sweep_owner: usize) -> SweepNesting {
         if !self.outrec_list[sweep_owner].is_sweep_ring {
-            return;
+            return SweepNesting::Unsettled;
         }
 
         // an owner the sweep left unowned goes to the root unchanged, so it nests as the sweep
@@ -367,7 +531,7 @@ impl ClipperBase {
 
         let ring = &self.outrec_list[sweep_owner];
         if !at_root && (ring.polypath.is_none() || !ring.nests_as_sweep) {
-            return;
+            return SweepNesting::Unsettled;
         }
 
         let inside = ring.is_sweep_outer != self.outrec_list[outrec_idx].is_sweep_outer;
@@ -381,13 +545,13 @@ impl ClipperBase {
             if (!inside && self.outrec_list[outrec_idx].owner() != Some(sweep_owner))
                 || !self.is_input_small(outrec_idx)
             {
-                return;
+                return SweepNesting::Unsettled;
             }
             let (Some(op1), Some(op2)) = (
                 self.outrec_list[outrec_idx].pts(),
                 self.outrec_list[sweep_owner].pts(),
             ) else {
-                return;
+                return SweepNesting::Unsettled;
             };
             let side = if inside {
                 PointInPolygonResult::IsOutside
@@ -395,18 +559,18 @@ impl ClipperBase {
                 PointInPolygonResult::IsInside
             };
             if has_vertex_clearly_on(op1, op2, &self.outpt_arena, side) {
-                return;
+                return SweepNesting::Unsettled;
             }
 
             self.outrec_list[outrec_idx].set_owner(expected);
 
             if let Some(expected) = expected {
                 if self.outrec_list[expected].polypath.is_none() {
-                    self.recursive_check_owners_into(expected, add_child);
+                    return SweepNesting::AsSweepIn(expected);
                 }
             }
         }
 
-        self.outrec_list[outrec_idx].nests_as_sweep = true;
+        SweepNesting::AsSweep
     }
 }

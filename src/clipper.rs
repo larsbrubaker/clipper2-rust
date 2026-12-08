@@ -485,60 +485,25 @@ pub struct PolyFace64 {
     pub hole_node_indices: Vec<usize>,
 }
 
-/// Helper: recursively collect paths from a PolyPath64 node.
-fn poly_path_to_paths64(tree: &PolyTree64, node_idx: usize, paths: &mut Paths64) {
-    paths.push(tree.nodes[node_idx].polygon().clone());
-    for &child_idx in tree.nodes[node_idx].children() {
-        poly_path_to_paths64(tree, child_idx, paths);
-    }
-}
-
-/// Helper: recursively collect paths from a PolyPathD node.
-fn poly_path_to_paths_d(tree: &PolyTreeD, node_idx: usize, paths: &mut PathsD) {
-    paths.push(tree.nodes[node_idx].polygon().clone());
-    for &child_idx in tree.nodes[node_idx].children() {
-        poly_path_to_paths_d(tree, child_idx, paths);
-    }
+/// Every node below the root of a tree, each ahead of its children and a node's
+/// children in their order, given the children of a node. That is the order C++'s
+/// recursive walks take; unlike C++, the nodes still to visit are kept in a `Vec`, so a
+/// tree as deep as its input has rings inside rings can't overflow the stack
+fn nodes_in_pre_order<'a>(children: impl Fn(usize) -> &'a [usize]) -> impl Iterator<Item = usize> {
+    let mut pending: Vec<usize> = children(0).iter().rev().copied().collect();
+    std::iter::from_fn(move || {
+        let node_idx = pending.pop()?;
+        pending.extend(children(node_idx).iter().rev());
+        Some(node_idx)
+    })
 }
 
 /// Convert a PolyTree64 to a flat list of Paths64.
 /// Direct port from clipper.h PolyTreeToPaths64.
 pub fn poly_tree_to_paths64(polytree: &PolyTree64) -> Paths64 {
-    let mut result = Paths64::new();
-    let root = &polytree.nodes[0];
-    for &child_idx in root.children() {
-        poly_path_to_paths64(polytree, child_idx, &mut result);
-    }
-    result
-}
-
-/// Helper: recursively collect solid faces from a PolyPath64 node.
-fn poly_path_to_faces64(tree: &PolyTree64, node_idx: usize, faces: &mut Vec<PolyFace64>) {
-    let node = &tree.nodes[node_idx];
-
-    if !node.polygon().is_empty() && !tree.is_hole(node_idx) {
-        let mut holes = Paths64::new();
-        let mut hole_node_indices = Vec::new();
-        for &child_idx in node.children() {
-            let child = &tree.nodes[child_idx];
-            if tree.is_hole(child_idx) && !child.polygon().is_empty() {
-                holes.push(child.polygon().clone());
-                hole_node_indices.push(child_idx);
-            }
-        }
-
-        faces.push(PolyFace64 {
-            node_index: node_idx,
-            depth: tree.level(node_idx),
-            outer: node.polygon().clone(),
-            holes,
-            hole_node_indices,
-        });
-    }
-
-    for &child_idx in node.children() {
-        poly_path_to_faces64(tree, child_idx, faces);
-    }
+    nodes_in_pre_order(|node_idx| polytree.nodes[node_idx].children())
+        .map(|node_idx| polytree.nodes[node_idx].polygon().clone())
+        .collect()
 }
 
 /// Convert a `PolyTree64` into solid faces with immediate hole ownership.
@@ -549,9 +514,30 @@ fn poly_path_to_faces64(tree: &PolyTree64, node_idx: usize, faces: &mut Vec<Poly
 #[must_use]
 pub fn poly_tree_to_faces64(polytree: &PolyTree64) -> Vec<PolyFace64> {
     let mut result = Vec::new();
-    let root = &polytree.nodes[0];
-    for &child_idx in root.children() {
-        poly_path_to_faces64(polytree, child_idx, &mut result);
+
+    for node_idx in nodes_in_pre_order(|node_idx| polytree.nodes[node_idx].children()) {
+        let node = &polytree.nodes[node_idx];
+        if node.polygon().is_empty() || polytree.is_hole(node_idx) {
+            continue;
+        }
+
+        let mut holes = Paths64::new();
+        let mut hole_node_indices = Vec::new();
+        for &child_idx in node.children() {
+            let child = &polytree.nodes[child_idx];
+            if polytree.is_hole(child_idx) && !child.polygon().is_empty() {
+                holes.push(child.polygon().clone());
+                hole_node_indices.push(child_idx);
+            }
+        }
+
+        result.push(PolyFace64 {
+            node_index: node_idx,
+            depth: polytree.level(node_idx),
+            outer: node.polygon().clone(),
+            holes,
+            hole_node_indices,
+        });
     }
     result
 }
@@ -559,56 +545,47 @@ pub fn poly_tree_to_faces64(polytree: &PolyTree64) -> Vec<PolyFace64> {
 /// Convert a PolyTreeD to a flat list of PathsD.
 /// Direct port from clipper.h PolyTreeToPathsD.
 pub fn poly_tree_to_paths_d(polytree: &PolyTreeD) -> PathsD {
-    let mut result = PathsD::new();
-    let root = &polytree.nodes[0];
-    for &child_idx in root.children() {
-        poly_path_to_paths_d(polytree, child_idx, &mut result);
-    }
-    result
+    nodes_in_pre_order(|node_idx| polytree.nodes[node_idx].children())
+        .map(|node_idx| polytree.nodes[node_idx].polygon().clone())
+        .collect()
 }
 
 /// Check that all children in a PolyTree64 are fully contained by their parents.
-/// Direct port from clipper.h CheckPolytreeFullyContainsChildren.
+/// Port from clipper.h CheckPolytreeFullyContainsChildren and
+/// details::PolyPath64ContainsChildren, which calls itself for each child that has
+/// children. The nodes are tested in the same order here, and however deep the tree, it
+/// takes no more of the stack.
 pub fn check_polytree_fully_contains_children(polytree: &PolyTree64) -> bool {
-    let root = &polytree.nodes[0];
-    for &child_idx in root.children() {
-        if polytree.nodes[child_idx].count() > 0
-            && !poly_path64_contains_children(polytree, child_idx)
-        {
-            return false;
+    nodes_in_pre_order(|node_idx| polytree.nodes[node_idx].children()).all(|child_idx| {
+        match polytree.nodes[child_idx].parent() {
+            // the root has no polygon to hold its children
+            None | Some(0) => true,
+            Some(parent_idx) => polygon_holds_child(
+                polytree.nodes[parent_idx].polygon(),
+                polytree.nodes[child_idx].polygon(),
+            ),
         }
-    }
-    true
+    })
 }
 
-/// Helper: check if a PolyPath64 node's children are all contained within it.
-/// Direct port from clipper.h details::PolyPath64ContainsChildren.
-fn poly_path64_contains_children(tree: &PolyTree64, node_idx: usize) -> bool {
-    let parent_polygon = tree.nodes[node_idx].polygon();
-    for &child_idx in tree.nodes[node_idx].children() {
-        let child_polygon = tree.nodes[child_idx].polygon();
-        // Return false if this child isn't fully contained by its parent.
-        // Checking for a single vertex outside is a bit too crude since
-        // it doesn't account for rounding errors. It's better to check
-        // for consecutive vertices found outside the parent's polygon.
-        let mut outside_cnt: i32 = 0;
-        for pt in child_polygon {
-            let result = point_in_polygon(*pt, parent_polygon);
-            if result == PointInPolygonResult::IsInside {
-                outside_cnt -= 1;
-            } else if result == PointInPolygonResult::IsOutside {
-                outside_cnt += 1;
-            }
-            if outside_cnt > 1 {
-                return false;
-            } else if outside_cnt < -1 {
-                break;
-            }
+/// Whether a child's polygon is fully contained by its parent's.
+/// Port from the loop of clipper.h details::PolyPath64ContainsChildren.
+fn polygon_holds_child(parent_polygon: &Path64, child_polygon: &Path64) -> bool {
+    // Checking for a single vertex outside is a bit too crude since
+    // it doesn't account for rounding errors. It's better to check
+    // for consecutive vertices found outside the parent's polygon.
+    let mut outside_cnt: i32 = 0;
+    for pt in child_polygon {
+        let result = point_in_polygon(*pt, parent_polygon);
+        if result == PointInPolygonResult::IsInside {
+            outside_cnt -= 1;
+        } else if result == PointInPolygonResult::IsOutside {
+            outside_cnt += 1;
         }
-
-        // Now check any nested children too
-        if tree.nodes[child_idx].count() > 0 && !poly_path64_contains_children(tree, child_idx) {
+        if outside_cnt > 1 {
             return false;
+        } else if outside_cnt < -1 {
+            break;
         }
     }
     true
@@ -945,45 +922,52 @@ where
 // Ramer-Douglas-Peucker
 // ============================================================================
 
-/// Recursive step of Ramer-Douglas-Peucker: set the flags of the points between
-/// `begin` and `end` to keep, and clear those of trailing copies of `path[begin]`.
+/// The work of Ramer-Douglas-Peucker: set the flags of the points between `begin` and
+/// `end` to keep, and clear those of trailing copies of `path[begin]`.
 /// The caller must ensure `begin <= end < path.len()`, `flags.len() > end` and an
 /// `eps_sqrd` that is neither negative nor NaN. As in C++, none of this is checked:
-/// otherwise the call may panic, do nothing, or recurse without end.
-/// Direct port from clipper.h RDP.
+/// otherwise the call may panic, do nothing, or not return.
+/// Port from clipper.h RDP. Unlike C++, which calls itself for each half of a range, the
+/// halves still to do wait in a `Vec`: a path can be cut one point at a time, as deep as
+/// it is long, and a stack overflow can't be caught. They are done in the order C++
+/// does them: all of the first half, then the second.
 pub(crate) fn rdp<T>(path: &Path<T>, begin: usize, end: usize, eps_sqrd: f64, flags: &mut [bool])
 where
     T: Copy + ToF64 + PartialEq,
 {
-    let mut idx = 0;
-    let mut max_d = 0.0;
-    let mut actual_end = end;
+    let mut ranges = vec![(begin, end)];
 
-    // Handle duplicate endpoints
-    while actual_end > begin && path[begin] == path[actual_end] {
-        flags[actual_end] = false;
-        actual_end -= 1;
-    }
+    while let Some((begin, end)) = ranges.pop() {
+        let mut idx = 0;
+        let mut max_d = 0.0;
+        let mut actual_end = end;
 
-    for i in (begin + 1)..actual_end {
-        let d = perpendic_dist_from_line_sqrd(path[i], path[begin], path[actual_end]);
-        if d <= max_d {
+        // Handle duplicate endpoints
+        while actual_end > begin && path[begin] == path[actual_end] {
+            flags[actual_end] = false;
+            actual_end -= 1;
+        }
+
+        for i in (begin + 1)..actual_end {
+            let d = perpendic_dist_from_line_sqrd(path[i], path[begin], path[actual_end]);
+            if d <= max_d {
+                continue;
+            }
+            max_d = d;
+            idx = i;
+        }
+
+        if max_d <= eps_sqrd {
             continue;
         }
-        max_d = d;
-        idx = i;
-    }
 
-    if max_d <= eps_sqrd {
-        return;
-    }
-
-    flags[idx] = true;
-    if idx > begin + 1 {
-        rdp(path, begin, idx, eps_sqrd, flags);
-    }
-    if idx < actual_end - 1 {
-        rdp(path, idx, actual_end, eps_sqrd, flags);
+        flags[idx] = true;
+        if idx < actual_end - 1 {
+            ranges.push((idx, actual_end));
+        }
+        if idx > begin + 1 {
+            ranges.push((begin, idx));
+        }
     }
 }
 

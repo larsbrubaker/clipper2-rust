@@ -740,6 +740,10 @@ pub(crate) struct ClipperBase {
     using_polytree: bool,
     /// built on first use by PolyTree nesting
     sweep_bands: Vec<SweepBand>,
+    /// PolyTree nesting's work in waiting, which C++ keeps on the call stack: the split
+    /// lists a search has gone on from, and the rings waiting for their owner to be placed
+    split_searches: Vec<nesting::SplitSearch>,
+    rings_placing: Vec<nesting::Placing>,
     /// ring edge count at or below which PolyTree nesting uses brute force rather
     /// than a StripeIndex; 64 is an empirical break-even
     pub(crate) pip_index_threshold: usize,
@@ -821,6 +825,8 @@ impl ClipperBase {
             succeeded: true,
             using_polytree: false,
             sweep_bands: Vec::new(),
+            split_searches: Vec::new(),
+            rings_placing: Vec::new(),
             pip_index_threshold: 64,
             bot_y: 0,
             minima_list_sorted: false,
@@ -1354,6 +1360,8 @@ impl ClipperBase {
         self.outpt_arena = Vec::new();
         self.outrec_list = Vec::new();
         self.sweep_bands.clear();
+        self.split_searches = Vec::new();
+        self.rings_placing = Vec::new();
         #[cfg(feature = "using_z")]
         {
             self.collect_crossing_ops = false;

@@ -154,6 +154,12 @@
 //! - One execution may use at most `u32::MAX` slots in each engine arena and panics with
 //!   "Clipper arena full" beyond that. It takes over 100 GiB of output points to reach.
 //!   C++ has no such limit on 64-bit targets.
+//! - Nothing calls itself to a depth the input decides. In C++, PolyTree nesting
+//!   (`RecursiveCheckOwners`, `CheckSplitOwner`), the PolyTree walks (`PolyTreeToPaths64`,
+//!   `PolyPath::Area`, `CheckPolytreeFullyContainsChildren`) and `RamerDouglasPeucker`
+//!   recurse once per nested ring, per level of the tree or per point, and a deep enough
+//!   input overflows the stack. The crate keeps that work in heap memory, does it in the
+//!   same order and returns the same output.
 //! - Triangulation stays ([`triangulate_64`](crate::triangulate_64),
 //!   [`triangulate_d`](crate::triangulate_d)). Upstream removed it in 3.0.0; the crate
 //!   keeps its port of the module's last upstream revision.

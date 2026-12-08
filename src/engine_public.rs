@@ -119,19 +119,49 @@ impl PolyTree64 {
         lvl > 0 && (lvl & 1) == 0
     }
 
-    /// Get total area including children
+    /// Area of a node and everything below it
+    /// Port from clipper.engine.h PolyPath64::Area. However deep the tree, it takes no
+    /// more of the stack
     pub fn area_of(&self, node_idx: usize) -> f64 {
-        let mut result = area(&self.nodes[node_idx].polygon);
-        for &child_idx in &self.nodes[node_idx].children {
-            result += self.area_of(child_idx);
-        }
-        result
+        subtree_area(
+            node_idx,
+            |node_idx| area(&self.nodes[node_idx].polygon),
+            |node_idx| &self.nodes[node_idx].children,
+        )
     }
 }
 
 impl Default for PolyTree64 {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The area of a node plus, for each child in turn, the area of the child's whole
+/// subtree, given a node's own area and its children.
+/// C++'s PolyPath64::Area and PolyPathD::Area call themselves for each child. Sums of
+/// doubles depend on how they are grouped, so this adds a subtree's total to its parent's
+/// running sum just as they do; unlike them, it keeps the sums of the nodes it is below
+/// in a `Vec`, so a tree as deep as its input has rings inside rings can't overflow the
+/// stack
+fn subtree_area<'a>(
+    node_idx: usize,
+    area_of_node: impl Fn(usize) -> f64,
+    children: impl Fn(usize) -> &'a [usize],
+) -> f64 {
+    // for each node above the current one: the node, its next child, and its sum so far
+    let mut above: Vec<(usize, usize, f64)> = Vec::new();
+    let (mut node_idx, mut next_child, mut sum) = (node_idx, 0, area_of_node(node_idx));
+
+    loop {
+        if let Some(&child_idx) = children(node_idx).get(next_child) {
+            above.push((node_idx, next_child + 1, sum));
+            (node_idx, next_child, sum) = (child_idx, 0, area_of_node(child_idx));
+        } else if let Some((parent_idx, parent_next, parent_sum)) = above.pop() {
+            (node_idx, next_child, sum) = (parent_idx, parent_next, parent_sum + sum);
+        } else {
+            return sum;
+        }
     }
 }
 
@@ -266,12 +296,14 @@ impl PolyTreeD {
     }
 
     /// Area of a node and everything below it
-    /// Direct port from clipper.engine.h PolyPathD::Area
+    /// Port from clipper.engine.h PolyPathD::Area. However deep the tree, it takes no
+    /// more of the stack
     pub fn area_of(&self, node_idx: usize) -> f64 {
-        let node = &self.nodes[node_idx];
-        node.children
-            .iter()
-            .fold(area(&node.polygon), |a, &child| a + self.area_of(child))
+        subtree_area(
+            node_idx,
+            |node_idx| area(&self.nodes[node_idx].polygon),
+            |node_idx| &self.nodes[node_idx].children,
+        )
     }
 }
 

@@ -8,7 +8,11 @@ Case format (one block per case):
     <TAG> <x0> <y0> <x1> <y1> ...     (zero or more path lines)
     E
 Tags: S closed subject, O open subject, C clip, P generic path,
-      A minkowski pattern, B minkowski path.
+      A minkowski pattern, B minkowski path,
+      G <reps> <x0> <x1> <y0> <y1> <dx0> <dx1> <dy0> <dy1>: a rectangle whose sides move
+        by their d each repetition. A case's G lines stand for the closed subjects, in
+        this order: for k in 0..reps, each G line's rectangle
+        (x0+k*dx0, y0+k*dy0) (x1+k*dx1, y0+k*dy0) (x1+k*dx1, y1+k*dy1) (x0+k*dx0, y1+k*dy1).
 Kinds / args:
     B64  ct fr                         Clipper64 Execute(closed, open)
     T64  ct fr                         Clipper64 Execute(PolyTree64, open)
@@ -25,10 +29,8 @@ jt: 0 Square 1 Bevel 2 Round 3 Miter; et: 0 Polygon 1 Joined 2 Butt 3 Square 4 R
 Decimal values are written as exact short decimal strings so both
 correctly-rounded parsers (strtod / f64::from_str) produce the same double.
 
-Usage: gen_cases.py main <outdir>     categories a..e, <=1000 cases per file
-       gen_cases.py probes <outdir>   category f deep-recursion probes
+Usage: gen_cases.py main <outdir>     categories a..f, <=1000 cases per file
        gen_cases.py bfuzz <outdir> <seed> <n>  open-path LocMin branch fuzz (b2)
-       gen_cases.py probes_split <outdir>   category f brick-wall (outrec split) probes
 """
 import math
 import os
@@ -313,70 +315,50 @@ def cat_e(outdir, rng):
     return w.n
 
 
-# ---------------------------------------------------------------- probes (f)
+# ------------------------------------------------------------ deep nesting (f)
 
-def rings(n):
-    """n concentric squares (alternating orientation irrelevant for EvenOdd)."""
-    return [[(-k, -k), (k, -k), (k, k), (-k, k)] for k in range(1, n + 1)]
-
-
-def touching_rings(n):
-    """Nested diamonds; diamond k touches diamond k+1 at one vertex, alternating
-    right / left (centres alternate 0, -1), so every annulus is pinched."""
-    out = []
-    for k in range(1, n + 1):
-        c = 0 if k % 2 == 1 else -1
-        out.append([(c + k, 0), (c, k), (c - k, 0), (c, -k)])
-    return out
-
-
-def diamond_chain(n):
-    """One closed path tracing n diamonds that touch at corners (figure-8 chain)."""
-    top = [(0, 0)]
-    for i in range(n):
-        top += [(4 * i + 2, 2), (4 * i + 4, 0)]
-    bot = []
-    for i in range(n - 1, -1, -1):
-        bot += [(4 * i + 2, -2), (4 * i, 0)]
-    return [top + bot[:-1]]
-
-
-def brick_wall(rows, cols):
-    """Rows of 10x4 bricks with 1-unit gaps, alternate rows offset by 5; rows touch
-    exactly along horizontals, so the union is one polygon with ~rows*cols holes
-    created through horizontal joins / outrec splits."""
-    out = []
-    for r in range(rows):
-        off = 5 * (r % 2)
-        for c in range(cols):
-            x = off + 11 * c
-            out.append([(x, 4 * r), (x + 10, 4 * r), (x + 10, 4 * r + 4), (x, 4 * r + 4)])
-    return out
+# Rectangles repeated with a shift or a growth (see the G tag), as [x0, x1, y0, y1, dx0,
+# dx1, dy0, dy1]. With EvenOdd, "nest" gives rings nested about as deep as the repetitions,
+# each split off the one around it where they touch along a horizontal, and "chain" gives
+# a ring split off a ring split off a ring, as many times over. They take
+# RecursiveCheckOwners and CheckSplitOwner as deep as the input is long.
+DEEP = {
+    "nest": [
+        [[0, 3, 5, 9, -1, 1, -1, 1], [4, 6, 2, 4, 1, 1, -1, -1]],
+        [[2, 6, 2, 6, -1, -1, 0, 0], [2, 5, 3, 6, -1, 1, -1, 1]],
+        [[5, 9, 2, 6, -1, -1, 0, 0], [5, 9, 2, 5, -1, 1, -1, 1]],
+        [[0, 3, 1, 2, -1, 1, -1, 1], [0, 3, 0, 4, -1, 1, 2, 2], [1, 3, 2, 6, -1, 1, 1, 3]],
+        [[4, 6, 2, 5, -1, 1, 0, 1], [4, 6, 4, 7, -1, -1, 0, 0]],
+        [[0, 4, 5, 8, -1, 1, 1, 1], [1, 3, 2, 4, -1, 1, 0, 1]],
+    ],
+    "chain": [
+        [[2, 6, 2, 5, -1, -1, 1, 1], [2, 3, 5, 6, -1, -1, 1, 1]],
+        [[0, 4, 0, 2, -4, -4, 0, 0], [0, 2, 1, 3, -4, -4, 0, 0], [5, 6, 0, 1, -4, -4, 0, 0]],
+        [[3, 7, 3, 6, -3, -3, -1, -1], [1, 3, 4, 6, -3, -3, -1, -1], [0, 4, 3, 4, -3, -3, -1, -1]],
+        [[0, 1, 4, 7, -2, -2, 1, 1], [1, 3, 5, 7, -2, -2, 1, 1], [2, 4, 3, 7, -2, -2, 1, 1]],
+        [[4, 6, 2, 6, -2, -2, 0, 0], [1, 5, 1, 5, -2, -2, 0, 0], [2, 3, 5, 9, -2, -2, 0, 0]],
+        [[5, 8, 2, 4, -1, -1, 3, 3], [2, 6, 4, 7, -1, -1, 3, 3], [3, 6, 1, 2, -1, -1, 3, 3]],
+    ],
+}
 
 
-def wall_square(n):
-    k = max(2, int(round(math.sqrt(n))))
-    return brick_wall(k, k)
-
-
-def wall_tall(n):
-    return brick_wall(n, 3)
-
-
-def probes(outdir, split_families=False):
-    sizes = [100, 300, 1000, 2000, 5000, 10000, 20000]
-    fams = {"rings": rings, "touch": touching_rings, "chain": diamond_chain}
-    if split_families:
-        fams = {"wallsq": wall_square, "walltall": wall_tall}
-    for fname, fn in fams.items():
-        for n in sizes:
-            w = Writer(outdir, f"f{fname}{n}_")
-            paths = fn(n)
-            lines = [fmt_path("S", p) for p in paths]
-            w.case("T64", [2, 0], lines)      # union EvenOdd -> PolyTree
-            w.case("B64", [2, 0], lines)      # union EvenOdd -> paths
-            w.case("T64", [2, 1], lines)      # union NonZero -> PolyTree
-            w.flush()
+def cat_f(outdir, rng):
+    w = Writer(outdir, "f")
+    for motifs in DEEP.values():
+        for motif in motifs:
+            for reps in (2, 3, 5, 9, 17, 40, 100):
+                lines = ["G " + " ".join(str(v) for v in [reps] + rect) for rect in motif]
+                for fr in (0, 1):
+                    w.case("T64", [2, fr], lines)
+                    w.case("T64", [4, fr], lines)
+                w.case("B64", [2, 0], lines)
+                w.case("TD", [2, 0, 2], lines)
+    # deep enough to overflow a small stack, were the owner checks to recurse
+    for motif, reps in ((DEEP["nest"][0], 3000), (DEEP["nest"][1], 1200), (DEEP["chain"][0], 2000)):
+        lines = ["G " + " ".join(str(v) for v in [reps] + rect) for rect in motif]
+        w.case("T64", [2, 0], lines)
+    w.flush()
+    return w.n
 
 
 def main():
@@ -385,15 +367,13 @@ def main():
     if mode == "main":
         counts = {}
         for cat, fn, seed in (("a", cat_a, 1001), ("b", cat_b, 2002), ("c", cat_c, 3003),
-                              ("d", cat_d, 4004), ("e", cat_e, 5005)):
+                              ("d", cat_d, 4004), ("e", cat_e, 5005), ("f", cat_f, 6006)):
             counts[cat] = fn(outdir, random.Random(seed))
         print(" ".join(f"{k}={v}" for k, v in counts.items()), "total", sum(counts.values()))
     elif mode == "bfuzz":
         bfuzz(outdir, int(sys.argv[3]), int(sys.argv[4]))
-    elif mode == "probes_split":
-        probes(outdir, split_families=True)
     else:
-        probes(outdir)
+        sys.exit(__doc__)
 
 
 

@@ -73,6 +73,28 @@ struct Case {
   std::vector<std::pair<char, std::vector<std::string>>> paths;
 };
 
+// The G lines of a case stand for its closed subjects (see gen_cases.py)
+static void expand_repeats(Case& c) {
+  std::vector<std::vector<int64_t>> rects;
+  std::vector<std::pair<char, std::vector<std::string>>> rest;
+  for (auto& [tag, v] : c.paths) {
+    if (tag != 'G') { rest.push_back({tag, v}); continue; }
+    std::vector<int64_t> r;
+    for (auto& t : v) r.push_back(std::strtoll(t.c_str(), nullptr, 10));
+    rects.push_back(r);
+  }
+  if (rects.empty()) return;
+  for (int64_t k = 0; k < rects[0][0]; ++k)
+    for (auto& r : rects) {
+      const int64_t x0 = r[1] + k * r[5], x1 = r[2] + k * r[6];
+      const int64_t y0 = r[3] + k * r[7], y1 = r[4] + k * r[8];
+      std::vector<std::string> v;
+      for (int64_t n : {x0, y0, x1, y0, x1, y1, x0, y1}) v.push_back(std::to_string(n));
+      rest.push_back({'S', v});
+    }
+  c.paths = std::move(rest);
+}
+
 static Path64 to64(const std::vector<std::string>& v) {
   Path64 p;
   for (size_t i = 0; i + 1 < v.size(); i += 2)
@@ -201,6 +223,7 @@ int main(int argc, char** argv) {
       c.args.assign(v.begin() + 2, v.end());
     } else if (line == "E") {
       if (skip.count(c.id)) continue;
+      expand_repeats(c);
       if (!full.empty()) {
         if (c.id != full) continue;
         std::string o;
