@@ -626,8 +626,20 @@ where
     }
 }
 
+/// Seals [`ToF64`] and [`FromF64`]: their provided methods carry the engine's rules for
+/// integral and floating-point coordinates, which an outside type cannot be held to.
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for i64 {}
+    impl Sealed for i32 {}
+    impl Sealed for f64 {}
+    impl Sealed for f32 {}
+}
+
 /// Helper trait for converting to f64 - matching C++ `static_cast<double>` behavior
-pub trait ToF64 {
+///
+/// Sealed: implemented for `i64`, `i32`, `f64` and `f32` only.
+pub trait ToF64: sealed::Sealed {
     fn to_f64(self) -> f64;
 
     /// The exact value of an integer type, `None` for any other. [`transform_path`]
@@ -1599,7 +1611,9 @@ pub use get_bounds_path as get_bounds;
 
 /// Trait for converting from f64 with appropriate rounding behavior
 /// Matches C++ `Point<T>` constructor semantics: rounds for integral types, casts for float
-pub trait FromF64: Copy {
+///
+/// Sealed: implemented for `i64` and `f64` only.
+pub trait FromF64: Copy + sealed::Sealed {
     fn from_f64(val: f64) -> Self;
     fn is_integral() -> bool;
 

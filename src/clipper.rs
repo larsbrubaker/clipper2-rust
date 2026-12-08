@@ -951,7 +951,7 @@ where
 /// `eps_sqrd` that is neither negative nor NaN. As in C++, none of this is checked:
 /// otherwise the call may panic, do nothing, or recurse without end.
 /// Direct port from clipper.h RDP.
-pub fn rdp<T>(path: &Path<T>, begin: usize, end: usize, eps_sqrd: f64, flags: &mut [bool])
+pub(crate) fn rdp<T>(path: &Path<T>, begin: usize, end: usize, eps_sqrd: f64, flags: &mut [bool])
 where
     T: Copy + ToF64 + PartialEq,
 {

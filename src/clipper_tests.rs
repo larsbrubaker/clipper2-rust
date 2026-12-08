@@ -731,3 +731,13 @@ fn test_simplify_path_d_overflowing_distances_match_cpp() {
         vec![(0, p), (n, p)]
     );
 }
+
+#[test]
+fn rdp_flags_the_points_to_keep() {
+    let path = make_path64(&[0, 0, 10, 1, 20, 0, 30, 8, 40, 0, 50, 0, 60, 1, 70, 0]);
+    let mut flags = vec![false; path.len()];
+    flags[0] = true;
+    flags[path.len() - 1] = true;
+    rdp(&path, 0, path.len() - 1, 4.0, &mut flags);
+    assert_eq!(flags, [true, false, true, true, true, false, false, true]);
+}

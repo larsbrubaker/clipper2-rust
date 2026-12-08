@@ -371,16 +371,6 @@ fn invalid_rect_constants() {
 }
 
 #[test]
-fn rdp_flags_the_points_to_keep() {
-    let path = mk(&[0, 0, 10, 1, 20, 0, 30, 8, 40, 0, 50, 0, 60, 1, 70, 0]);
-    let mut flags = vec![false; path.len()];
-    flags[0] = true;
-    flags[path.len() - 1] = true;
-    rdp(&path, 0, path.len() - 1, 4.0, &mut flags);
-    assert_eq!(flags, [true, false, true, true, true, false, false, true]);
-}
-
-#[test]
 fn clipper_offset_default_has_the_cpp_default_arguments() {
     let co = ClipperOffset::default();
     assert_eq!(co.miter_limit(), 2.0);
