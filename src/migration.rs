@@ -1,7 +1,7 @@
 //! Upgrading from clipper2-rust 1.3 to 2.0. This module holds documentation only.
 //!
-//! Crate 2.0 ports Clipper2 C++ 3.0.0 (PolyClipping/Clipper2 commit `733d8da`); crate 1.3
-//! followed C++ 1.5.4. Crate versions follow semver for the Rust API and are separate
+//! Crate 2.0 ports Clipper2 C++ 3.0.0 with the fixes upstream has made since
+//! (PolyClipping/Clipper2 up to commit `c9ed35b`); crate 1.3 followed C++ 1.5.4. Crate versions follow semver for the Rust API and are separate
 //! from upstream's numbers: [`CLIPPER2_VERSION`](crate::CLIPPER2_VERSION) gives the
 //! upstream version, `"3.0.0"`.
 //!
@@ -74,6 +74,9 @@
 //!   PolyTree nesting. Crossings are rounded to the nearest integer (1.3 truncated) and
 //!   an integer crossing can snap to a nearby segment end; intersections are sorted
 //!   stably; twisted loops and nesting are handled differently.
+//! - Two edges that meet at a vertex are joined there only if they are collinear (since
+//!   2.0.1, upstream commit `c9ed35b`). Intersecting the triangle (0,0),(1,4),(1,2) with
+//!   itself gave nothing in 1.3 and in 2.0.0, and gives the triangle now.
 //! - `Clipper64::execute_tree`, `ClipperD::execute` and `ClipperD::execute_tree` leave the
 //!   caller's outputs untouched when the sweep fails (1.3 cleared them first).
 //! - `clear()` on `Clipper64` and `ClipperD` frees the vertex storage and no longer

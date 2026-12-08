@@ -2,7 +2,7 @@
 //
 // `tests/data/cpp_parity/<name>.txt` holds cases and `<name>.expected` holds, for
 // each case, the FNV-1a hash of the canonical text of what the C++ library returned
-// (upstream commit 733d8da, Clang, arm64). This test runs every case through the crate,
+// (upstream commit c9ed35b, Clang, arm64). This test runs every case through the crate,
 // builds the same canonical text and compares the hashes, so any change in an output
 // path, in the order of paths, in a start point or in an orientation fails here.
 //

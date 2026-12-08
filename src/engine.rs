@@ -2095,6 +2095,12 @@ impl ClipperBase {
         if !is_collinear(e_top, pt, p_top) {
             return;
         }
+        // pt is exact at e's own vertex, where a rounded x match can hide a gap between the edges
+        if pt == self.active_arena[e_idx].bot
+            && !is_collinear(self.active_arena[prev_idx].bot, pt, p_top)
+        {
+            return;
+        }
 
         let e_or = self.active_arena[e_idx].outrec.unwrap();
         let p_or = self.active_arena[prev_idx].outrec.unwrap();
@@ -2157,6 +2163,12 @@ impl ClipperBase {
         }
 
         if !is_collinear(e_top, pt, n_top) {
+            return;
+        }
+        // pt is exact at e's own vertex, where a rounded x match can hide a gap between the edges
+        if pt == self.active_arena[e_idx].bot
+            && !is_collinear(self.active_arena[next_idx].bot, pt, n_top)
+        {
             return;
         }
 

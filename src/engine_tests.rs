@@ -1559,7 +1559,9 @@ fn test_cpp_parity_clamped_intersection_stays_in_scanbeam() {
     let clips = vec![make_path64(&[2513, 3, 39, 1, -2078, 7])];
     assert_eq!(
         execute_64(ClipType::Union, FillRule::EvenOdd, &subjects, &clips),
-        vec![make_path64(&[2513, 3, -1892, 7, -2056, 7, 39, 1])]
+        vec![make_path64(&[
+            2513, 3, -1892, 7, -2740, 8, -2160, 7, -2056, 7, 39, 1
+        ])]
     );
 }
 
@@ -1624,8 +1626,8 @@ fn test_cpp_parity_check_split_owner_cyclic_splits() {
                 2,
                 true,
                 make_path64(&[
-                    4, 3, 5, 3, 5, 2, 5, 1, 6, 2, 6, 1, 7, 2, 7, 1, 6, 1, 5, 1, 4, 1, 6, 2, 5, 2,
-                    4, 2, 4, 1, 3, 2, 1, 1, 2, 1, 3, 2, 4, 2
+                    4, 3, 5, 3, 6, 3, 5, 2, 5, 1, 6, 2, 6, 1, 7, 2, 7, 1, 6, 1, 5, 1, 4, 1, 6, 2,
+                    5, 2, 4, 2, 4, 1, 3, 2, 1, 1, 2, 1, 3, 2, 4, 2
                 ])
             ),
             (1, false, make_path64(&[7, 9, 6, 9, 6, 8, 7, 8])),

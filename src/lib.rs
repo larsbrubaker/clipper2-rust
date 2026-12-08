@@ -6,10 +6,10 @@
 //! clipping and offsetting library, created by Angus Johnson and now maintained by
 //! Seth Hillbrand.
 //!
-//! It ports Clipper2 C++ 3.0.0 (upstream commit `733d8da`). `tests/test_cpp_parity.rs`
-//! compares its output with that version's, path for path, on 14,911 cases of
-//! clipping, PolyTree building, offsetting, rectangle clipping, simplification and
-//! Minkowski sums. Coming from crate 1.3? See [`migration`].
+//! It ports Clipper2 C++ 3.0.0 with the fixes upstream has made since (up to commit
+//! `c9ed35b`). `tests/test_cpp_parity.rs` compares its output with that commit's, path
+//! for path, on 14,911 cases of clipping, PolyTree building, offsetting, rectangle
+//! clipping, simplification and Minkowski sums. Coming from crate 1.3? See [`migration`].
 //! Triangulation is a Rust extension: C++ 3.0.0 removed it.
 //!
 //! ## Features

@@ -20,7 +20,7 @@
 set -euo pipefail
 
 UPSTREAM_REPO=https://github.com/PolyClipping/Clipper2.git
-UPSTREAM_COMMIT=733d8da402f35316af7182f7cbf8104a9537b0ef
+UPSTREAM_COMMIT=c9ed35b80778a6b37ea00575ad289b1de19ab2d7
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=$ROOT/target/cpp_parity

@@ -701,3 +701,21 @@ fn test_union_keeps_thin_lobe() {
 
     assert_eq!(winding, 1);
 }
+
+// From TestPolygons.cpp - TestSelfClipKeepsConvergingEdges (PolyClipping/Clipper2#22)
+#[test]
+fn test_self_clip_keeps_converging_edges() {
+    // the edges from 1,4 and 1,2 meet at 0,0 and lie half a unit apart at y = 2, where rounding
+    // gave them one x
+    let subject = vec![clipper2_rust::make_path64(&[0, 0, 1, 4, 1, 2])];
+
+    assert_eq!(
+        clipper2_rust::area_paths(&clipper2_rust::intersect_64(
+            &subject,
+            &subject,
+            clipper2_rust::FillRule::NonZero
+        )),
+        1.0
+    );
+    assert!(clipper2_rust::xor_64(&subject, &subject, clipper2_rust::FillRule::NonZero).is_empty());
+}
