@@ -193,8 +193,11 @@ pub(super) fn add_paths_(
 /// added after a clipper has attached the container, which keeps the minima it
 /// attached. Unlike C++, a clipper copies what it attaches, so the container may
 /// also be cleared or dropped afterwards (C++ would then read freed vertices), and
-/// attaching it twice equals adding its paths twice (C++ would make two minima
-/// share vertices, which its sweep doesn't support).
+/// attaching it twice equals adding its paths twice. Upstream C++ 3.0.0 shares the
+/// vertices on a repeated attach, and its sweep can then fail an assertion or, with
+/// asserts off, never finish, as for the closed paths of
+/// [PolyClipping/Clipper2#25](https://github.com/PolyClipping/Clipper2/issues/25)
+/// (a fix in a fork is not upstream).
 #[derive(Debug, Default)]
 pub struct ReuseableDataContainer64 {
     vertices: Vec<Vertex>,
