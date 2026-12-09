@@ -91,6 +91,10 @@ fn test_multiple_polygons() {
                 count_diff <= 2
             } else if is_in_list(test_number, &[23, 45, 87, 102, 111, 113, 191]) {
                 count_diff <= 1
+            } else if test_number == 185 {
+                // unlike C++, the crate keeps the hole 630,424 643,410 642,409, an input
+                // triangle of area 13.5 with two corners a unit apart (PolyClipping/Clipper2#27)
+                measured_count == stored_count + 1
             } else {
                 measured_count == stored_count
             };
@@ -718,4 +722,112 @@ fn test_self_clip_keeps_converging_edges() {
         1.0
     );
     assert!(clipper2_rust::xor_64(&subject, &subject, clipper2_rust::FillRule::NonZero).is_empty());
+}
+
+// Not in TestPolygons.cpp: C++ c9ed35b returns nothing for each of these triangles
+// (PolyClipping/Clipper2#27). Two corners of each are within a unit of each other, and a triangle
+// like that was kept only with room for a point 0.7 from every side, as if rounding had made it.
+// Every side here is an input edge, so no rounding is involved.
+#[test]
+fn test_clip_keeps_input_triangle_with_two_close_corners() {
+    use clipper2_rust::FillRule::{EvenOdd, NonZero};
+    let triangles: [[i64; 6]; 11] = [
+        [0, 0, 1, 0, 0, 1],
+        [3, 1, 8, 7, 9, 7],
+        [0, 8, 8, 3, 9, 2],
+        [4, 6, 5, 7, 9, 9],
+        [0, 1, 1, 0, 10, 10],
+        [3, 4, 4, 5, 10, 10],
+        [6, 5, 9, 8, 9, 9],
+        [4, 6, 8, 4, 9, 5],
+        [2, 1, 10, 7, 10, 8],
+        [1, 8, 1, 9, 6, 5],
+        [0, 5, 8, 9, 9, 8],
+    ];
+    let none = Paths64::new();
+
+    for triangle in &triangles {
+        let subject = vec![clipper2_rust::make_path64(triangle)];
+        let expected = area_paths(&subject).abs();
+
+        for fill_rule in [NonZero, EvenOdd] {
+            for solution in [
+                clipper2_rust::union_64(&subject, &none, fill_rule),
+                clipper2_rust::union_64(&subject, &subject, fill_rule),
+                clipper2_rust::intersect_64(&subject, &subject, fill_rule),
+            ] {
+                assert_eq!(solution.len(), 1, "{:?}", triangle);
+                assert_eq!(solution[0].len(), 3, "{:?}", triangle);
+                assert_eq!(area_paths(&solution), expected, "{:?}", triangle);
+            }
+
+            assert!(clipper2_rust::xor_64(&subject, &subject, fill_rule).is_empty());
+            assert!(clipper2_rust::difference_64(&subject, &subject, fill_rule).is_empty());
+        }
+    }
+}
+
+// Not in TestPolygons.cpp: every triangle with corners on a 6 x 6 grid, in both orientations,
+// comes back from a union with itself (PolyClipping/Clipper2#27)
+#[test]
+fn test_union_keeps_every_small_lattice_triangle() {
+    let points: Vec<Point64> = (0..36).map(|i| Point64::new(i % 6, i / 6)).collect();
+    let none = Paths64::new();
+    let mut count = 0;
+
+    for (i, &a) in points.iter().enumerate() {
+        for (j, &b) in points.iter().enumerate().skip(i + 1) {
+            for &c in points.iter().skip(j + 1) {
+                if (b.x - a.x) * (c.y - a.y) == (b.y - a.y) * (c.x - a.x) {
+                    continue;
+                }
+
+                for triangle in [vec![a, b, c], vec![c, b, a]] {
+                    let subject = vec![triangle];
+                    let expected = area_paths(&subject).abs();
+
+                    for solution in [
+                        clipper2_rust::union_64(&subject, &none, clipper2_rust::FillRule::NonZero),
+                        clipper2_rust::union_64(
+                            &subject,
+                            &subject,
+                            clipper2_rust::FillRule::EvenOdd,
+                        ),
+                    ] {
+                        assert_eq!(solution.len(), 1, "{:?}", subject);
+                        assert_eq!(area_paths(&solution).abs(), expected, "{:?}", subject);
+                    }
+                }
+                count += 1;
+            }
+        }
+    }
+
+    assert_eq!(count, 6768);
+}
+
+/// The check that keeps an input triangle takes differences of input coordinates. Input beyond
+/// the permitted range, which Clipper64 doesn't refuse, must not overflow them: the check then
+/// keeps nothing, as in C++.
+#[test]
+fn test_union_with_out_of_range_input_drops_small_triangle() {
+    let far = i64::MAX - 10;
+    let subjects = vec![
+        vec![Point64::new(0, 0), Point64::new(1, 0), Point64::new(0, 1)],
+        vec![
+            Point64::new(-far, -far),
+            Point64::new(-far + 5, -far),
+            Point64::new(-far + 5, -far + 5),
+            Point64::new(-far, -far + 5),
+        ],
+        vec![
+            Point64::new(far - 5, far - 5),
+            Point64::new(far, far - 5),
+            Point64::new(far, far),
+            Point64::new(far - 5, far),
+        ],
+    ];
+    let solution = clipper2_rust::union_64(&subjects, &Paths64::new(), FillRule::NonZero);
+
+    assert!(solution.iter().all(|path| path.len() == 4));
 }

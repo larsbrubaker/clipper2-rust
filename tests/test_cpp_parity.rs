@@ -24,6 +24,15 @@
 //
 // `tests/cpp_parity/regenerate.sh` rebuilds the cases and the expected hashes from the
 // C++ library. Run it when the port moves to a new upstream commit.
+//
+// `tests/data/cpp_parity/ahead_of_cpp.pinned` lists the cases where the crate differs from
+// C++ on purpose, because it fixes a C++ bug (see "Where 2.0 differs from C++ by choice" in
+// src/migration.rs), each with the hash of what the crate returns. Such a case must give
+// that hash, and C++ must still give another: once C++ agrees, the line has to go. To
+// rebuild the list after a fix, run
+//   CLIPPER2_AHEAD_OF_CPP_OUT=<an empty directory> cargo test --test test_cpp_parity
+// which writes every case that differs from C++ there, one file per category, and
+// concatenate those files under the header of the list.
 
 use clipper2_rust::*;
 use std::collections::HashMap;
@@ -303,9 +312,25 @@ fn parse_cases(text: &str) -> Vec<Case> {
     cases
 }
 
-/// Run every case of the category and compare with the C++ hashes
+/// The cases where the crate differs from C++ on purpose, with the crate's hash
+fn ahead_of_cpp() -> HashMap<String, String> {
+    let file =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/cpp_parity/ahead_of_cpp.pinned");
+    std::fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_once(' '))
+        .map(|(id, hash)| (id.to_string(), hash.trim().to_string()))
+        .collect()
+}
+
+/// Run every case of the category and compare with the C++ hashes, or with the crate's own
+/// for the cases listed as ahead of C++
 fn check_category(category: char) {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/cpp_parity");
+    let ahead = ahead_of_cpp();
+    let (mut ahead_seen, mut cpp_agrees, mut off_cpp) = (0, Vec::new(), String::new());
     let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -337,6 +362,16 @@ fn check_category(category: char) {
             let text = run(case);
             let hash = format!("{:016x}", fnv1a(&text));
             if expected.get(&case.id) != Some(&hash) {
+                writeln!(off_cpp, "{} {hash}", case.id).unwrap();
+            }
+            let pinned = ahead.get(&case.id);
+            if pinned.is_some() {
+                ahead_seen += 1;
+                if expected.get(&case.id) == pinned {
+                    cpp_agrees.push(case.id.clone());
+                }
+            }
+            if pinned.or(expected.get(&case.id)) != Some(&hash) {
                 if differing.is_empty() {
                     eprintln!("first differing case {}, the crate gives:\n{text}", case.id);
                 }
@@ -344,11 +379,28 @@ fn check_category(category: char) {
             }
         }
     }
+    if let Some(out) = std::env::var_os("CLIPPER2_AHEAD_OF_CPP_OUT") {
+        std::fs::write(
+            PathBuf::from(out).join(format!("{category}.pinned")),
+            off_cpp,
+        )
+        .unwrap();
+    }
     assert!(
         differing.is_empty(),
-        "{} of {count} cases differ from C++: {:?}",
+        "{} of {count} cases differ from C++, or from the crate's pinned output: {:?}",
         differing.len(),
         &differing[..differing.len().min(20)]
+    );
+    assert!(
+        cpp_agrees.is_empty(),
+        "C++ now gives the crate's output for {:?}: remove them from ahead_of_cpp.pinned",
+        &cpp_agrees[..cpp_agrees.len().min(20)]
+    );
+    assert_eq!(
+        ahead_seen,
+        ahead.keys().filter(|id| id.starts_with(category)).count(),
+        "ahead_of_cpp.pinned lists a case of category {category} that no case file has"
     );
 }
 

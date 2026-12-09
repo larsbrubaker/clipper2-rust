@@ -9,7 +9,8 @@
 //! It ports Clipper2 C++ 3.0.0 with the fixes upstream has made since (up to commit
 //! `c9ed35b`). `tests/test_cpp_parity.rs` compares its output with that commit's, path
 //! for path, on 14,911 cases of clipping, PolyTree building, offsetting, rectangle
-//! clipping, simplification and Minkowski sums. Coming from crate 1.3? See [`migration`].
+//! clipping, simplification and Minkowski sums. Where C++ has a bug the crate fixes it
+//! first; [`migration`] lists each such difference. Coming from crate 1.3? See [`migration`].
 //! Triangulation is a Rust extension: C++ 3.0.0 removed it.
 //!
 //! ## Features

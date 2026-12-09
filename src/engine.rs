@@ -740,6 +740,10 @@ pub(crate) struct ClipperBase {
     using_polytree: bool,
     /// built on first use by PolyTree nesting
     sweep_bands: Vec<SweepBand>,
+    /// built on first use by clean_collinear, for is_input_triangle_a_region
+    input_lines: Option<twists::InputLines>,
+    /// the output rings as noted while they are cleaned, for the same
+    ring_index: twists::RingIndex,
     /// PolyTree nesting's work in waiting, which C++ keeps on the call stack: the split
     /// lists a search has gone on from, and the rings waiting for their owner to be placed
     split_searches: Vec<nesting::SplitSearch>,
@@ -825,6 +829,8 @@ impl ClipperBase {
             succeeded: true,
             using_polytree: false,
             sweep_bands: Vec::new(),
+            input_lines: None,
+            ring_index: Default::default(),
             split_searches: Vec::new(),
             rings_placing: Vec::new(),
             pip_index_threshold: 64,
@@ -1269,6 +1275,8 @@ impl ClipperBase {
         self.actives = None;
         self.sel.clear();
         self.succeeded = true;
+        self.input_lines = None;
+        self.ring_index.clear();
     }
 
     /// Assign z to the out-point at ip_idx (inheriting from any matching edge
@@ -1345,6 +1353,8 @@ impl ClipperBase {
     /// Port from clipper.engine.cpp CleanUp; unlike C++, which releases one
     /// arena, each arena of Actives, OutPts and OutRecs is dropped
     pub fn clean_up(&mut self) {
+        self.input_lines = None;
+        self.ring_index.clear();
         self.actives = None;
         self.sel.clear();
         self.free_actives.clear();
@@ -3344,6 +3354,18 @@ impl ClipperBase {
 
     // ---- Clean collinear and self-intersection fixing ----
 
+    /// is_input_triangle_a_region, after building the lookups it needs
+    fn is_input_triangle(&mut self, outrec_idx: usize) -> bool {
+        if self.input_lines.is_none() {
+            self.input_lines = Some(twists::InputLines::new(self));
+        }
+        if self.input_triangle_corners(outrec_idx).is_none() {
+            return false;
+        }
+        self.note_ring_bounds();
+        self.is_input_triangle_a_region(outrec_idx)
+    }
+
     /// Clean collinear points from an OutRec
     /// Direct port from clipper.engine.cpp CleanCollinear (line 1525)
     pub fn clean_collinear(&mut self, outrec_idx: usize) {
@@ -3362,7 +3384,7 @@ impl ClipperBase {
         if self.outrec_list[or_idx]
             .pts()
             .map_or(true, |op| is_degenerate_ring(op, &self.outpt_arena))
-            || (judged && !self.is_twist_a_region(or_idx, None))
+            || (judged && !self.is_twist_a_region(or_idx, None) && !self.is_input_triangle(or_idx))
         {
             self.dispose_out_pts(or_idx);
             return;
@@ -3418,7 +3440,7 @@ impl ClipperBase {
 
         let mut twist = None;
 
-        if self.is_twist_a_region(or_idx, Some(&mut twist)) {
+        if self.is_twist_a_region(or_idx, Some(&mut twist)) || self.is_input_triangle(or_idx) {
             return;
         }
 

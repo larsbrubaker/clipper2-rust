@@ -20,6 +20,7 @@ use crate::core::{
 };
 use crate::engine_fns::{is_valid_closed_path, is_very_small_triangle, pts_really_close};
 use crate::FillRule;
+use std::collections::HashMap;
 
 /// Direct port from clipper.engine.cpp IsInRange
 fn is_in_range(pt: Point64) -> bool {
@@ -101,6 +102,266 @@ fn segment_enters_triangle(t: &[Point64; 3], a: Point64, b: Point64) -> bool {
     }
 
     along_side || (below != 0 && above != 0)
+}
+
+/// The closed input edges, laid out for is_input_triangle_a_region so that it needn't go
+/// through all of them for every triangle.
+/// Not in C++ (PolyClipping/Clipper2#27)
+pub(super) struct InputLines {
+    /// by the line the edges lie on: the stretches they cover, merged and in order. A stretch
+    /// is measured along x when the line is closer to horizontal and along y otherwise.
+    lines: HashMap<(i64, i64, i128), Vec<(i64, i64)>>,
+    /// every edge with whether it belongs to the clip
+    edges: Vec<(Point64, Point64, bool)>,
+    /// the y range is cut into bands of this height from `top`. bands[starts[i]..starts[i + 1]]
+    /// are the edges that touch band i, short ones only; `long` are the edges that touch more
+    /// than MAX_BANDS bands.
+    top: i64,
+    height: i64,
+    starts: Vec<usize>,
+    bands: Vec<u32>,
+    long: Vec<u32>,
+}
+
+/// the most bands an edge is listed in, and a triangle is looked up in
+const MAX_BANDS: i64 = 8;
+
+/// The line through two different points in range: its direction, reduced and pointing right
+/// (down when vertical), and the cross product of that direction with any point of the line
+fn line_key(p: Point64, r: Point64) -> (i64, i64, i128) {
+    let (mut dx, mut dy) = (r.x - p.x, r.y - p.y);
+    let (mut a, mut b) = (dx.unsigned_abs(), dy.unsigned_abs());
+
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+
+    dx /= a as i64;
+    dy /= a as i64;
+
+    if dx < 0 || (dx == 0 && dy < 0) {
+        (dx, dy) = (-dx, -dy);
+    }
+
+    (dx, dy, dx as i128 * p.y as i128 - dy as i128 * p.x as i128)
+}
+
+/// The stretch of the line with this key between two of its points
+fn stretch(key: (i64, i64, i128), p: Point64, r: Point64) -> (i64, i64) {
+    if key.0 >= key.1.abs() {
+        (p.x.min(r.x), p.x.max(r.x))
+    } else {
+        (p.y.min(r.y), p.y.max(r.y))
+    }
+}
+
+impl InputLines {
+    pub(super) fn new(clipper: &ClipperBase) -> Self {
+        let mut lines: HashMap<(i64, i64, i128), Vec<(i64, i64)>> = HashMap::new();
+        let mut edges = Vec::new();
+
+        for lm in &clipper.minima_list {
+            if lm.is_open {
+                continue;
+            }
+
+            let mut v = lm.vertex;
+
+            // each closed path's edges run from one local minimum to the next
+            loop {
+                let next = clipper.vertex_arena[v].next;
+                let u0 = clipper.vertex_arena[v].pt;
+                let u1 = clipper.vertex_arena[next].pt;
+
+                // the lookups take differences of coordinates, which only those in range allow;
+                // with any other input no triangle is found to be the input's
+                if !is_in_range(u0) || !is_in_range(u1) {
+                    return Self {
+                        lines: HashMap::new(),
+                        edges: Vec::new(),
+                        top: 0,
+                        height: 1,
+                        starts: vec![0; 2],
+                        bands: Vec::new(),
+                        long: Vec::new(),
+                    };
+                }
+
+                if u0 != u1 {
+                    let key = line_key(u0, u1);
+                    lines.entry(key).or_default().push(stretch(key, u0, u1));
+                    edges.push((u0, u1, lm.polytype == PathType::Clip));
+                }
+
+                v = next;
+                if (clipper.vertex_arena[v].flags & VertexFlags::LOCAL_MIN) != VertexFlags::EMPTY {
+                    break;
+                }
+            }
+        }
+
+        for stretches in lines.values_mut() {
+            stretches.sort_unstable();
+            let mut n = 0;
+
+            for i in 1..stretches.len() {
+                if stretches[i].0 <= stretches[n].1 {
+                    stretches[n].1 = stretches[n].1.max(stretches[i].1);
+                } else {
+                    n += 1;
+                    stretches[n] = stretches[i];
+                }
+            }
+
+            stretches.truncate(n + 1);
+        }
+
+        let top = edges.iter().map(|e| e.0.y.min(e.1.y)).min().unwrap_or(0);
+        let bottom = edges.iter().map(|e| e.0.y.max(e.1.y)).max().unwrap_or(0);
+        // as many bands as edges, up to 2^16; input y values span less than 2^62
+        let count = edges.len().clamp(1, 1 << 16) as i64;
+        let height = (bottom - top) / count + 1;
+        let band = |y: i64| ((y - top) / height) as usize;
+        let mut starts = vec![0usize; count as usize + 1];
+        let mut long = Vec::new();
+        let listed = |e: &(Point64, Point64, bool)| {
+            let (from, to) = (band(e.0.y.min(e.1.y)), band(e.0.y.max(e.1.y)));
+            (to - from < MAX_BANDS as usize).then_some(from..=to)
+        };
+
+        for (i, e) in edges.iter().enumerate() {
+            match listed(e) {
+                Some(touched) => touched.for_each(|b| starts[b + 1] += 1),
+                None => long.push(i as u32),
+            }
+        }
+
+        for b in 0..count as usize {
+            starts[b + 1] += starts[b];
+        }
+
+        let mut bands = vec![0u32; starts[count as usize]];
+        let mut next = starts.clone();
+
+        for (i, e) in edges.iter().enumerate() {
+            for b in listed(e).into_iter().flatten() {
+                bands[next[b]] = i as u32;
+                next[b] += 1;
+            }
+        }
+
+        Self {
+            lines,
+            edges,
+            top,
+            height,
+            starts,
+            bands,
+            long,
+        }
+    }
+
+    /// Whether closed input edges cover all of p-r, two different points in range
+    fn cover(&self, p: Point64, r: Point64) -> bool {
+        let key = line_key(p, r);
+        let Some(stretches) = self.lines.get(&key) else {
+            return false;
+        };
+        let (from, to) = stretch(key, p, r);
+        let after = stretches.partition_point(|s| s.0 <= from);
+
+        after > 0 && stretches[after - 1].1 >= to
+    }
+
+    /// The band of y, which may lie outside the input's y range
+    fn band(&self, y: i64) -> i64 {
+        (y - self.top).div_euclid(self.height)
+    }
+
+    /// The short edges that touch band b, which is one of the input's
+    fn band_edges(&self, b: i64) -> impl Iterator<Item = &(Point64, Point64, bool)> {
+        self.bands[self.starts[b as usize]..self.starts[b as usize + 1]]
+            .iter()
+            .map(|&i| &self.edges[i as usize])
+    }
+
+    fn long_edges(&self) -> impl Iterator<Item = &(Point64, Point64, bool)> {
+        self.long.iter().map(|&i| &self.edges[i as usize])
+    }
+
+    /// Every edge that reaches y, which is within the input's y range, among others; each once
+    fn edges_at(&self, y: i64) -> impl Iterator<Item = &(Point64, Point64, bool)> {
+        self.band_edges(self.band(y)).chain(self.long_edges())
+    }
+
+    /// Whether an edge crosses the interior of the triangle, which is within the input's y
+    /// range from top to bottom
+    fn crosses(&self, corners: &[Point64; 3], top: i64, bottom: i64) -> bool {
+        let (from, to) = (self.band(top), self.band(bottom));
+        let crosses = |e: &(Point64, Point64, bool)| segment_crosses_triangle(corners, e.0, e.1);
+
+        // a triangle across many bands is rare, and all the edges are fewer than its bands list
+        if to - from >= MAX_BANDS {
+            return self.edges.iter().any(crosses);
+        }
+
+        (from..=to).any(|b| self.band_edges(b).any(crosses)) || self.long_edges().any(crosses)
+    }
+}
+
+/// Whether segment a-b meets the interior of triangle t, by exact separating axes. Unlike
+/// segment_enters_triangle, a segment along the line of a side doesn't count.
+/// Not in C++ (PolyClipping/Clipper2#27)
+fn segment_crosses_triangle(t: &[Point64; 3], a: Point64, b: Point64) -> bool {
+    if a == b {
+        return false;
+    }
+
+    let orient = cross_product_sign_narrow(t[0], t[1], t[2]);
+    let (mut below, mut above) = (0, 0);
+
+    for i in 0..3 {
+        let side_a = cross_product_sign_narrow(t[i], t[(i + 1) % 3], a);
+        let side_b = cross_product_sign_narrow(t[i], t[(i + 1) % 3], b);
+
+        if side_a != orient && side_b != orient {
+            return false;
+        }
+
+        let side = cross_product_sign_narrow(a, b, t[i]);
+        below += i32::from(side < 0);
+        above += i32::from(side > 0);
+    }
+
+    below != 0 && above != 0
+}
+
+/// Adds the winding of edge a->b around the point `sum` / 3, as add_edge_winding does around
+/// q. Returns false when the point is on the edge. The ends are in range and `sum` is the sum
+/// of three points in range, so every product here is below 2^126.
+/// Not in C++ (PolyClipping/Clipper2#27)
+fn add_edge_winding_at_third(a: Point64, b: Point64, sum: (i128, i128), wind: &mut i32) -> bool {
+    let (ax, ay) = (3 * a.x as i128, 3 * a.y as i128);
+    let (bx, by) = (3 * b.x as i128, 3 * b.y as i128);
+
+    if (ay <= sum.1) == (by <= sum.1) {
+        return !(ay == sum.1 && (ax == sum.0 || (by == sum.1 && (ax < sum.0) != (bx < sum.0))));
+    }
+
+    // the cross product of a->b and b->point, in thirds
+    let cross = (b.x - a.x) as i128 * (sum.1 - by) - (b.y - a.y) as i128 * (sum.0 - bx);
+
+    if cross == 0 {
+        return false;
+    }
+
+    let side = if cross > 0 { 1 } else { -1 };
+
+    if (b.y > a.y) == (side > 0) {
+        *wind += side;
+    }
+
+    true
 }
 
 impl ClipperBase {
@@ -375,5 +636,250 @@ impl ClipperBase {
             ClipType::NoClip => return false,
         };
         filled == (rest_wind < 0)
+    }
+
+    /// Whether a very small triangle that is no twist is a region the input has exactly: each
+    /// of its sides lies on closed input edges, no input edge and no other ring enters it, and
+    /// at its centroid the input's answer and the other rings' winding are what it claims.
+    /// Such a triangle is a face of the input, which no rounding moved, so it needs no room
+    /// for a point NEAR_DIST from its sides, and its corners may be far apart.
+    ///
+    /// Not in C++, which is_twist_a_region follows: C++ 3.0.0 drops every input triangle with
+    /// two corners within a unit of each other and less room than that, whatever its area
+    /// (PolyClipping/Clipper2#27).
+    pub(super) fn is_input_triangle_a_region(&self, triangle: usize) -> bool {
+        let Some(corners) = self.input_triangle_corners(triangle) else {
+            return false;
+        };
+        let Some(lines) = &self.input_lines else {
+            return false;
+        };
+        let left = corners[0].x.min(corners[1].x).min(corners[2].x);
+        let right = corners[0].x.max(corners[1].x).max(corners[2].x);
+        let top = corners[0].y.min(corners[1].y).min(corners[2].y);
+        let bottom = corners[0].y.max(corners[1].y).max(corners[2].y);
+
+        // three times the centroid, which is strictly inside the triangle
+        let sum = (
+            corners[0].x as i128 + corners[1].x as i128 + corners[2].x as i128,
+            corners[0].y as i128 + corners[1].y as i128 + corners[2].y as i128,
+        );
+        let mut loop_wind = 0;
+
+        for i in 0..3 {
+            if !add_edge_winding_at_third(corners[i], corners[(i + 1) % 3], sum, &mut loop_wind) {
+                return false;
+            }
+        }
+
+        let mut wind = [0, 0];
+
+        // only an edge that reaches the centroid's y can wind around it
+        for &(u0, u1, is_clip) in lines.edges_at(sum.1.div_euclid(3) as i64) {
+            if !add_edge_winding_at_third(u0, u1, sum, &mut wind[usize::from(is_clip)]) {
+                return false;
+            }
+        }
+
+        if lines.crosses(&corners, top, bottom) {
+            return false;
+        }
+
+        let mut other_wind = 0;
+
+        for ring_idx in self
+            .ring_index
+            .rings_near(lines, top, bottom, self.outrec_list.len())
+        {
+            let ring = &self.outrec_list[ring_idx];
+
+            if ring_idx == triangle || ring.is_open {
+                continue;
+            }
+            let Some(start) = ring.pts() else { continue };
+            let [ring_left, ring_top, ring_right, ring_bottom] = self.ring_bounds(ring_idx, start);
+
+            // a ring clear of the triangle's bounds can't wind around the centroid or enter
+            if ring_right < left
+                || ring_left > right
+                || ring_bottom < top
+                || ring_top > bottom
+                || !is_valid_closed_path(ring.pts(), &self.outpt_arena)
+            {
+                continue;
+            }
+
+            let mut op = start;
+            let mut ring_wind = 0;
+
+            loop {
+                let next = self.outpt_arena[op].next_idx();
+                let u = self.outpt_arena[op].pt;
+                let v = self.outpt_arena[next].pt;
+
+                if !is_in_range(u)
+                    || !is_in_range(v)
+                    || segment_crosses_triangle(&corners, u, v)
+                    || !add_edge_winding_at_third(u, v, sum, &mut ring_wind)
+                {
+                    return false;
+                }
+
+                op = next;
+                if op == start {
+                    break;
+                }
+            }
+
+            // a twist not yet judged may still go, which is_twist_a_region waits for
+            if ring.is_pending && ring_wind != 0 {
+                return false;
+            }
+
+            other_wind += ring_wind;
+        }
+
+        let subj = is_filled_winding(wind[0], self.fillrule);
+        let clip = is_filled_winding(wind[1], self.fillrule);
+        let filled = match self.cliptype {
+            ClipType::Intersection => subj && clip,
+            ClipType::Union => subj || clip,
+            ClipType::Difference => subj && !clip,
+            ClipType::Xor => subj != clip,
+            ClipType::NoClip => return false,
+        };
+
+        // an island where nothing else is filled, or a hole in one outer ring
+        loop_wind != 0 && other_wind == i32::from(loop_wind <= 0) && filled == (loop_wind > 0)
+    }
+
+    /// The corners of a very small triangle that is no twist, if input edges cover each of
+    /// its sides. Nearly every such triangle that rounding made has a side on no input line,
+    /// most often its short one, and gets no further than this.
+    pub(super) fn input_triangle_corners(&self, triangle: usize) -> Option<[Point64; 3]> {
+        let ring = &self.outrec_list[triangle];
+        let pts = ring.pts().filter(|_| !ring.is_twist)?;
+        let op1 = &self.outpt_arena[pts];
+        let op2 = &self.outpt_arena[op1.next_idx()];
+        let op3 = &self.outpt_arena[op2.next_idx()];
+        let corners = [op1.pt, op2.pt, op3.pt];
+
+        if op3.next_idx() != pts
+            || !corners.iter().all(|&c| is_in_range(c))
+            || cross_product_sign_narrow(corners[0], corners[1], corners[2]) == 0
+        {
+            return None;
+        }
+
+        let lines = self.input_lines.as_ref()?;
+        let side = |i: usize| (corners[i], corners[(i + 1) % 3]);
+        let mut order = [0, 1, 2];
+
+        order.sort_unstable_by_key(|&i| {
+            let (p, r) = side(i);
+            (r.x - p.x).abs().max((r.y - p.y).abs())
+        });
+        order
+            .iter()
+            .all(|&i| lines.cover(side(i).0, side(i).1))
+            .then_some(corners)
+    }
+
+    /// Bounds that hold the ring through `start`: the ones noted for it, or its own
+    fn ring_bounds(&self, ring_idx: usize, start: usize) -> [i64; 4] {
+        match self.ring_index.bounds.get(ring_idx) {
+            Some(Some(bounds)) => *bounds,
+            _ => self.bounds_of_ring(start),
+        }
+    }
+
+    /// left, top, right and bottom of the ring through `start`
+    fn bounds_of_ring(&self, start: usize) -> [i64; 4] {
+        let pt = self.outpt_arena[start].pt;
+        let mut bounds = [pt.x, pt.y, pt.x, pt.y];
+        let mut op = self.outpt_arena[start].next_idx();
+
+        while op != start {
+            let pt = self.outpt_arena[op].pt;
+            bounds = [
+                bounds[0].min(pt.x),
+                bounds[1].min(pt.y),
+                bounds[2].max(pt.x),
+                bounds[3].max(pt.y),
+            ];
+            op = self.outpt_arena[op].next_idx();
+        }
+
+        bounds
+    }
+
+    /// Notes the bounds of the rings made since the last call, and the bands they touch.
+    /// While rings are cleaned they only lose points or split, so bounds noted once still
+    /// hold a ring later, and a ring without points gets none.
+    pub(super) fn note_ring_bounds(&mut self) {
+        let Some(lines) = &self.input_lines else {
+            return;
+        };
+
+        for ring_idx in self.ring_index.bounds.len()..self.outrec_list.len() {
+            let bounds = self.outrec_list[ring_idx]
+                .pts()
+                .map(|start| self.bounds_of_ring(start));
+
+            if let Some([_, top, _, bottom]) = bounds {
+                let (from, to) = (lines.band(top), lines.band(bottom));
+
+                if to - from < MAX_BANDS {
+                    for b in from..=to {
+                        self.ring_index
+                            .bands
+                            .entry(b)
+                            .or_default()
+                            .push(ring_idx as u32);
+                    }
+                } else {
+                    self.ring_index.long.push(ring_idx as u32);
+                }
+            }
+
+            self.ring_index.bounds.push(bounds);
+        }
+    }
+}
+
+/// The output rings by the bands their bounds touch, noted while the rings are cleaned
+/// Not in C++ (PolyClipping/Clipper2#27)
+#[derive(Default)]
+pub(super) struct RingIndex {
+    bounds: Vec<Option<[i64; 4]>>,
+    bands: HashMap<i64, Vec<u32>>,
+    long: Vec<u32>,
+}
+
+impl RingIndex {
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Every ring that had points when noted and may touch the y range, and every ring not
+    /// yet noted, each once; `count` is the number of rings
+    fn rings_near(&self, lines: &InputLines, top: i64, bottom: i64, count: usize) -> Vec<usize> {
+        let (from, to) = (lines.band(top), lines.band(bottom));
+
+        if to - from >= MAX_BANDS {
+            return (0..count).collect();
+        }
+
+        let mut rings: Vec<usize> = (from..=to)
+            .filter_map(|b| self.bands.get(&b))
+            .flatten()
+            .chain(&self.long)
+            .map(|&i| i as usize)
+            .chain(self.bounds.len()..count)
+            .collect();
+
+        rings.sort_unstable();
+        rings.dedup();
+        rings
     }
 }

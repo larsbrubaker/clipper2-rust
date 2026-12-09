@@ -77,6 +77,10 @@
 //! - Two edges that meet at a vertex are joined there only if they are collinear (since
 //!   2.0.1, upstream commit `c9ed35b`). Intersecting the triangle (0,0),(1,4),(1,2) with
 //!   itself gave nothing in 1.3 and in 2.0.0, and gives the triangle now.
+//! - A triangle of the input with two corners within a unit of each other is kept when
+//!   it is a region of the result. The union of the triangle (0,0),(1,0),(0,1) alone, or
+//!   of (0,0),(100,0),(0,1), gave nothing in 1.3 and up to 2.0.1, and gives the triangle
+//!   now. C++ still gives nothing (see below).
 //! - `Clipper64::execute_tree`, `ClipperD::execute` and `ClipperD::execute_tree` leave the
 //!   caller's outputs untouched when the sweep fails (1.3 cleared them first).
 //! - `clear()` on `Clipper64` and `ClipperD` frees the vertex storage and no longer
@@ -148,6 +152,18 @@
 //!
 //! ## Where 2.0 differs from C++ by choice
 //!
+//! - Clipping keeps an input triangle that has two corners within a unit of each other.
+//!   C++ takes every ring of three points with two such corners for a possible leftover
+//!   of rounding and drops it unless there is room inside it for a point 0.7 from each
+//!   side, which loses real triangles of any length and their area
+//!   ([PolyClipping/Clipper2#27](https://github.com/PolyClipping/Clipper2/issues/27)).
+//!   The crate also keeps such a ring when the input has that region exactly: closed
+//!   input edges cover each of its sides, no input edge and no other output ring crosses
+//!   it, and the clip type and fill rule fill it or leave it empty as the ring says.
+//!   Every other small triangle is judged as in C++, and so is every one when an input
+//!   coordinate is beyond the permitted range. This changes 411 of the 14,911 parity
+//!   cases; `tests/data/cpp_parity/ahead_of_cpp.pinned` lists them with the crate's
+//!   output.
 //! - [`round_to_int64`](crate::round_to_int64) saturates values outside the `i64` range
 //!   and takes NaN to 0 on every target. C++ has no defined result there, and its
 //!   binaries differ by platform. Such values arise only from coordinates outside the
