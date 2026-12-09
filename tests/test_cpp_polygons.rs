@@ -492,14 +492,79 @@ fn test_union_keeps_hole_between_touching_contours() {
     assert_ne!(is_positive(&solution[0]), is_positive(&solution[1]));
 }
 
-// Not in TestPolygons.cpp: the #17 fixture above plus a remote pair of triangles near the
-// coordinate limit M, pinned to the output of C++ fcf1d60. This documents a shared upstream
-// limitation: with x = M-16 a crossing in the disconnected remote component rounds to (M+1,-786),
-// and the twist check rejects its candidate on that out-of-range ring edge, so the #17 hole near
-// the origin disappears. With x = M-8192 the hole stays. Skipping rings whose bounding box is
-// disjoint from the candidate triangle would avoid this upstream; such a fix shows up here.
+// From TestPolygons.cpp - TestUnionKeepsHoleBesideRemoteCrossing (PolyClipping/Clipper2#24)
 #[test]
-fn test_union_remote_out_of_range_crossing_drops_hole() {
+fn test_union_keeps_hole_beside_remote_crossing() {
+    // the remote triangles cross at a point that rounds to MAX_COORD + 1. The hole of
+    // TestUnionKeepsHoleBetweenTouchingContours was discarded because the ring through that point
+    // was out of range, though it lies nowhere near the hole.
+    let path = clipper2_rust::make_path64;
+    let x = clipper2_rust::core::constants::MAX_COORD - 16;
+    let subject = vec![
+        path(&[
+            9035040, -1518829, 8467159, -916142, 3130000, 0, 3351655, 4512897, 2983653, 4903454,
+            -4290000, 1480000, 2860000, -7470000,
+        ]),
+        path(&[x - 127, -1000, x, 1000, x - 4096, 1000]),
+    ];
+    let clip = vec![
+        path(&[6864912, 5923282, -155381, 8234882, 9645694, -2166911]),
+        path(&[x, -900, x - 120, 1100, x - 1024, 1100]),
+    ];
+    let notch = Point64::new(4982938, 1198918);
+
+    let mut clipper = Clipper64::new();
+    clipper.add_subject(&subject);
+    clipper.add_clip(&clip);
+    let mut solution = Paths64::new();
+    clipper.execute(
+        ClipType::Union,
+        clipper2_rust::FillRule::NonZero,
+        &mut solution,
+        None,
+    );
+    let (mut rings, mut winding) = (0, 0);
+
+    for path in &solution {
+        if point_in_polygon(notch, path) != PointInPolygonResult::IsInside {
+            continue;
+        }
+
+        rings += 1;
+        winding += if is_positive(path) { 1 } else { -1 };
+    }
+
+    assert_eq!(rings, 2);
+    assert_eq!(winding, 0);
+
+    let mut tree = PolyTree64::new();
+    let mut open = Paths64::new();
+    clipper.execute_tree(
+        ClipType::Union,
+        clipper2_rust::FillRule::NonZero,
+        &mut tree,
+        &mut open,
+    );
+    let mut holes = 0;
+
+    for &outer in tree.nodes[0].children() {
+        for &hole in tree.nodes[outer].children() {
+            holes += usize::from(
+                point_in_polygon(notch, tree.nodes[hole].polygon())
+                    == PointInPolygonResult::IsInside,
+            );
+        }
+    }
+
+    assert_eq!(holes, 1);
+}
+
+// Not in TestPolygons.cpp: the fixture of TestUnionKeepsHoleBesideRemoteCrossing with the remote
+// triangles at x = M-16, where a crossing rounds to (M+1,-786), and at x = M-8192, where it stays in
+// range, pinned to the output of C++ bd1c619 (PolyClipping/Clipper2#24). Either way the #17 hole
+// near the origin is kept, as a hole of the outer ring in the PolyTree.
+#[test]
+fn test_union_keeps_hole_whether_remote_crossing_is_in_range() {
     let path = clipper2_rust::make_path64;
     // (depth, is_hole, polygon) of every node, in preorder
     fn nodes(tree: &PolyTree64, idx: usize, depth: usize, out: &mut Vec<(usize, bool, Path64)>) {
@@ -576,6 +641,7 @@ fn test_union_remote_out_of_range_crossing_drops_hole() {
                 2305843009213693808,
                 -1000,
             ]),
+            path(&[3130000, 0, 3351655, 4512896, 8467159, -916142]),
             path(&[
                 2305843009213693952,
                 -690,
@@ -585,7 +651,7 @@ fn test_union_remote_out_of_range_crossing_drops_hole() {
                 -786,
             ]),
         ],
-        &[(0, false, 0), (0, false, 1), (0, false, 2)],
+        &[(0, false, 0), (1, true, 2), (0, false, 1), (0, false, 3)],
     );
     check(
         8192,
