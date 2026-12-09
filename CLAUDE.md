@@ -27,7 +27,7 @@ When a bug is reported, always follow this workflow:
 ## Testing
 
 - Tests MUST test actual production code, not copies - Never duplicate production logic in tests. Import and call the real code. Tests that verify copied code prove nothing about the actual system.
-- Tests must verify **exact behavioral match** with the C++ implementation
+- Tests must verify **exact behavioral match** with the C++ implementation; a test for a bug the crate fixes ahead of C++ pins the fixed behavior and says so
 - When test failures occur, use the fix-test-failures agent (`.claude/agents/fix-test-failures.md`) — it treats all failures as real bugs and resolves them through instrumentation and root cause analysis, never by weakening tests
 
 ## Documentation
@@ -44,14 +44,25 @@ When a bug is reported, always follow this workflow:
 
 ## C++ to Rust Porting Rules
 
-This project is a strict port of the Clipper2 C++ library to Rust. These rules ensure fidelity:
+This project is a port of the Clipper2 C++ library to Rust. These rules ensure fidelity:
 
 ### Exact Behavioral Matching
-- Rust implementation must match C++ behavior exactly
+- Rust implementation must match C++ behavior exactly, except where C++ has a bug (see below)
 - Same algorithms, same mathematical precision
 - Same edge case handling, same error conditions
 - Same performance characteristics (or better)
 - No "close enough" implementations
+
+### Bug Fixes Go Ahead of C++
+Matching C++ is the default, not the limit. The goal is the best library we can make, so a C++ bug (a wrong result, a crash, a hang, undefined behavior) is fixed here without waiting for upstream:
+
+- Fix it test-first, with a test that fails on the C++ behavior.
+- Keep the difference as small as the fix. What the fix does not touch still matches C++ exactly, and `tests/test_cpp_parity.rs` still passes.
+- List the difference under "differs from C++ by choice" in `src/migration.rs`, with the upstream issue.
+- Report it upstream as an issue that carries the fix (upstream takes issues, not pull requests). They may take it or not.
+- When upstream fixes the same bug its own way, port its fix if the result is as good or better.
+
+Never hold or turn down a verified fix because upstream does not have it yet.
 
 ### Dependency-Ordered Implementation
 Before implementing any function:

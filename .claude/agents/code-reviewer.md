@@ -13,7 +13,7 @@ You are a senior code reviewer specializing in Rust code quality, correctness, a
 
 This is **clipper2-rust**, a strict port of the Clipper2 C++ computational geometry library to Rust:
 - Port of Clipper2 (polygon clipping, offsetting, rect-clipping, Minkowski operations)
-- Must match C++ behavior exactly — same algorithms, same precision, same edge cases
+- Must match C++ behavior exactly — same algorithms, same precision, same edge cases. A deliberate fix of a C++ bug is the one exception (CLAUDE.md, "Bug Fixes Go Ahead of C++"): check that it has a failing-on-C++ test and is listed in `src/migration.rs`
 - Uses integer coordinates (i64) and floating-point coordinates (f64)
 - C++ source at [github.com/AngusJohnson/Clipper2](https://github.com/AngusJohnson/Clipper2) for reference
 

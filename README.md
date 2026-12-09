@@ -249,7 +249,7 @@ Contributions are welcome! Please note:
 
 1. All functions must be **complete** — no `todo!()` or stubs
 2. Tests required for all new functionality
-3. Must match C++ behavioral semantics for ported code
+3. Ported code must match C++ behavior; a fix for a C++ bug is welcome before upstream has it, with a test that shows the bug
 4. Run `cargo test` and `cargo clippy` before submitting
 
 ## License
