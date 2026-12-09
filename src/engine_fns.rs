@@ -277,7 +277,9 @@ pub fn is_valid_ael_order(
 }
 
 /// is_valid_ael_order for edges with the same curr_x, out of line as most calls
-/// need only the comparison before it
+/// need only the comparison before it. Unlike C++, a newcomer that runs in line
+/// with the resident's top can keep the side of the resident it starts on
+/// (PolyClipping/Clipper2#28, see "differs from C++ by choice" in src/migration.rs)
 #[inline(never)]
 fn is_valid_ael_order_at_same_x(
     resident: &Active,
@@ -311,11 +313,26 @@ fn is_valid_ael_order_at_same_x(
         && vertex_arena[newcomer.vertex_top].pt.y > vertex_arena[resident.vertex_top].pt.y
     {
         let nv = next_vertex(newcomer, vertex_arena);
-        return cross_product_sign(
+        let turn = cross_product_sign(
             newcomer.bot,
             vertex_arena[newcomer.vertex_top].pt,
             vertex_arena[nv].pt,
-        ) >= 0;
+        );
+        if turn == 0 {
+            // The newcomer runs on in line with the resident's top, so its turn says nothing, and the
+            // rounded curr_x can hide which side of the resident the newcomer starts on. Take that
+            // side when it keeps the resident outside the newcomer's local minimum, where the
+            // edges then meet only at the resident's top (PolyClipping/Clipper2#28)
+            let side = cross_product_sign(
+                resident.bot,
+                vertex_arena[resident.vertex_top].pt,
+                newcomer.bot,
+            );
+            if side != 0 && newcomer.is_left_bound == (side > 0) {
+                return side > 0;
+            }
+        }
+        return turn >= 0;
     }
 
     let y = newcomer.bot.y;

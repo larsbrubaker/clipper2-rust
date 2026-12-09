@@ -166,6 +166,20 @@
 //!   coordinate is beyond the permitted range. This changes 411 of the 14,911 parity
 //!   cases; `tests/data/cpp_parity/ahead_of_cpp.pinned` lists them with the crate's
 //!   output.
+//! - A run of edges from a local minimum that is in line with another edge's top stays on
+//!   its own side of that edge. Where the other edge is under half a unit from the local
+//!   minimum, its rounded x is the local minimum's, and C++ takes the run's turn there
+//!   (which is none) to mean the run lies to its right. It then crosses the run over that
+//!   edge and flattens the spike between them, so the union of a simple polygon with itself
+//!   loses area ([PolyClipping/Clipper2#28](https://github.com/PolyClipping/Clipper2/issues/28)).
+//!   The crate decides that case by which side of the other edge the local minimum truly
+//!   lies on, when that keeps the other edge outside both bounds of the local minimum, so
+//!   the edges meet only at its top. Other ties are ordered as in C++. No parity case
+//!   changes. Scored against each case computed at 65,536 times the scale, the change is
+//!   not better everywhere: in 1.2 million random cases on each of the grids 11, 21 and
+//!   101, it made 35 results closer to the true result and 15 further away (area 38
+//!   closer, 9 further). The worse ones are slivers under a unit wide that other edges
+//!   cross, where rounding to the grid loses area whichever side the run is on.
 //! - A twisted loop is judged against the output rings near it only. In C++ a crossing
 //!   anywhere that rounds just beyond the coordinate range (`MAX_COORD + 1`) makes every
 //!   such loop fail, so a real hole far from that crossing disappears
