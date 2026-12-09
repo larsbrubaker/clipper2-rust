@@ -552,23 +552,12 @@ impl ClipperBase {
                 continue;
             }
             let Some(start) = ring.pts() else { continue };
-            let pt = self.outpt_arena[start].pt;
-            let (mut ring_left, mut ring_right, mut ring_top, mut ring_bottom) =
-                (pt.x, pt.x, pt.y, pt.y);
-            let mut op2 = self.outpt_arena[start].next_idx();
-
-            while op2 != start {
-                let pt = self.outpt_arena[op2].pt;
-                ring_left = ring_left.min(pt.x);
-                ring_right = ring_right.max(pt.x);
-                ring_top = ring_top.min(pt.y);
-                ring_bottom = ring_bottom.max(pt.y);
-                op2 = self.outpt_arena[op2].next_idx();
-            }
+            let [ring_left, ring_top, ring_right, ring_bottom] = self.bounds_of_ring(start);
 
             // a ring clear of the loop's bounds can't wind around q or enter the loop, so it's
             // skipped before its range is checked, which a crossing far away may have rounded
-            // beyond (PolyClipping/Clipper2#24)
+            // beyond. Not in C++, where such a crossing loses the loop
+            // (PolyClipping/Clipper2#24)
             if ring_right < left || ring_left > right || ring_bottom < top || ring_top > bottom {
                 continue;
             }

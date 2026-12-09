@@ -492,7 +492,8 @@ fn test_union_keeps_hole_between_touching_contours() {
     assert_ne!(is_positive(&solution[0]), is_positive(&solution[1]));
 }
 
-// From TestPolygons.cpp - TestUnionKeepsHoleBesideRemoteCrossing (PolyClipping/Clipper2#24)
+// Not in TestPolygons.cpp: the crate is ahead of C++ here, where c9ed35b loses the hole
+// (PolyClipping/Clipper2#24)
 #[test]
 fn test_union_keeps_hole_beside_remote_crossing() {
     // the remote triangles cross at a point that rounds to MAX_COORD + 1. The hole of
@@ -559,10 +560,11 @@ fn test_union_keeps_hole_beside_remote_crossing() {
     assert_eq!(holes, 1);
 }
 
-// Not in TestPolygons.cpp: the fixture of TestUnionKeepsHoleBesideRemoteCrossing with the remote
-// triangles at x = M-16, where a crossing rounds to (M+1,-786), and at x = M-8192, where it stays in
-// range, pinned to the output of C++ bd1c619 (PolyClipping/Clipper2#24). Either way the #17 hole
-// near the origin is kept, as a hole of the outer ring in the PolyTree.
+// Not in TestPolygons.cpp: the fixture above with the remote triangles at x = M-16, where a
+// crossing rounds to (M+1,-786), and at x = M-8192, where it stays in range, pinned to the crate's
+// output. Either way the #17 hole near the origin is kept, as a hole of the outer ring in the
+// PolyTree. C++ c9ed35b loses it at M-16 (PolyClipping/Clipper2#24); with the fix proposed
+// there (Dexus/Clipper2@bd1c619) its output is the one pinned.
 #[test]
 fn test_union_keeps_hole_whether_remote_crossing_is_in_range() {
     let path = clipper2_rust::make_path64;

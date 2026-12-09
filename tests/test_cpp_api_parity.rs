@@ -135,8 +135,8 @@ fn reuseable_data_gives_cpp_results_and_survives_execute_and_clear() {
 
 /// Upstream C++ 3.0.0 shares the vertices on a repeated attach, and its sweep can then
 /// fail an assertion or, with asserts off, never return, as for the closed paths of
-/// https://github.com/PolyClipping/Clipper2/issues/25 (a fix in a fork is not
-/// upstream). The copy behaves like adding the same paths twice.
+/// https://github.com/PolyClipping/Clipper2/issues/25. The copy behaves like adding the
+/// same paths twice.
 #[test]
 fn reuseable_data_attached_twice_equals_adding_the_paths_twice() {
     let data = container();

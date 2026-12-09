@@ -196,8 +196,7 @@ pub(super) fn add_paths_(
 /// attaching it twice equals adding its paths twice. Upstream C++ 3.0.0 shares the
 /// vertices on a repeated attach, and its sweep can then fail an assertion or, with
 /// asserts off, never finish, as for the closed paths of
-/// [PolyClipping/Clipper2#25](https://github.com/PolyClipping/Clipper2/issues/25)
-/// (a fix in a fork is not upstream).
+/// [PolyClipping/Clipper2#25](https://github.com/PolyClipping/Clipper2/issues/25).
 #[derive(Debug, Default)]
 pub struct ReuseableDataContainer64 {
     vertices: Vec<Vertex>,
