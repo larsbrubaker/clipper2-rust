@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use wasm_bindgen::prelude::*;
 
 use clipper2_rust::core::{
