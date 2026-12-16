@@ -1784,9 +1784,8 @@ fn out_rec_index_links_are_u32() {
 
 /// do_horizontal asks for top_x at the y of the vertex after a horizontal, which can lie far
 /// outside the edge's own y range. Near MAX_COORD the rounded offset and the sum leave i64;
-/// the offset saturates as round_to_int64 does, C++ (undefined there) wraps the
-/// sum, and so must a debug build rather than panic. Found by clamped offsets; values from
-/// such a union.
+/// the x clamps (C++ is undefined there), and a debug build does not panic. Found by clamped
+/// offsets; values from such a union.
 #[test]
 fn test_top_x_extrapolation_past_i64() {
     let max = crate::core::constants::MAX_COORD;
@@ -1795,23 +1794,174 @@ fn test_top_x_extrapolation_past_i64() {
     ae.top = Point64::new(max, max - 12);
     ae.dx = crate::engine_fns::get_dx(ae.bot, ae.top);
     let far_y = 2305841909702066176;
-    // the offset is past i64 and saturates, on every target
-    let offset = i64::MAX;
-    assert_eq!(
-        crate::engine_fns::top_x(&ae, far_y),
-        ae.bot.x.wrapping_add(offset)
-    );
+    assert_eq!(crate::engine_fns::top_x(&ae, far_y), i64::MAX);
 }
 
-/// A representable offset whose sum with bot.x leaves i64 wraps on every target
+/// A representable offset whose sum with bot.x leaves i64 clamps on every target
 #[test]
-fn test_top_x_sum_past_i64_wraps() {
+fn test_top_x_sum_past_i64_clamps() {
     let mut ae = Active::new();
     ae.bot = Point64::new(1 << 62, 0);
     ae.top = Point64::new((1 << 62) + (1 << 40), -1);
     ae.dx = crate::engine_fns::get_dx(ae.bot, ae.top);
     // the offset is exactly 2^62
+    assert_eq!(crate::engine_fns::top_x(&ae, -(1 << 22)), i64::MAX);
+    ae.bot.x = -(1 << 62);
+    ae.top.x = -(1 << 62) - (1 << 40);
+    ae.dx = crate::engine_fns::get_dx(ae.bot, ae.top);
     assert_eq!(crate::engine_fns::top_x(&ae, -(1 << 22)), i64::MIN);
+}
+
+/// An offset beyond i64 that an opposite bot.x brings back into range gives the exact x;
+/// saturating the offset first would give i64::MAX - 10^18
+#[test]
+fn test_top_x_offset_past_i64_cancelled_by_bot_x() {
+    let mut ae = Active::new();
+    ae.bot = Point64::new(-1_000_000_000_000_000_000, 0);
+    ae.top = Point64::new(-1_000_000_000_000_000_000 + 10_000_000_000_000, -1);
+    ae.dx = crate::engine_fns::get_dx(ae.bot, ae.top);
+    assert_eq!(ae.dx, -1e13);
+    assert_eq!(
+        crate::engine_fns::top_x(&ae, -1_000_000),
+        9_000_000_000_000_000_000
+    );
+}
+
+/// Wherever the offset and the sum fit in i64, top_x is the plain C++ sum
+#[test]
+fn test_top_x_in_range_is_the_cpp_sum() {
+    let mut ae = Active::new();
+    for (bot, top) in [
+        ((-3, 7), (12, -5)),
+        ((1_000_000_007, -999), (-999_999_937, 1_000_001)),
+        (
+            (-37_279_890_976, 1_170_770_523_722),
+            (-51_679_890_976, 1_170_770_523_721),
+        ),
+    ] {
+        ae.bot = Point64::new(bot.0, bot.1);
+        ae.top = Point64::new(top.0, top.1);
+        ae.dx = crate::engine_fns::get_dx(ae.bot, ae.top);
+        for y in [
+            top.1 - 3,
+            top.1 + 1,
+            (bot.1 + top.1) / 2,
+            bot.1 + 2,
+            bot.1 + 1000,
+        ] {
+            let offset = crate::core::round_to_int64(ae.dx * (y - ae.bot.y) as f64);
+            if let Some(x) = ae.bot.x.checked_add(offset) {
+                if offset != i64::MAX && offset != i64::MIN {
+                    assert_eq!(crate::engine_fns::top_x(&ae, y), x);
+                }
+            }
+        }
+    }
+}
+
+/// A near-horizontal edge (a dy of 1 over a dx of 1.44e10) asked 1.44e10 below its bottom
+/// by do_horizontal, at coordinates far inside MAX_COORD: the exact x is -2.07e20. Wrapped
+/// to +9.2e18 it made do_horizontal stop at the wrong edge, and the union joined two
+/// polygons that meet at one point into one ring that touches itself there.
+#[test]
+fn test_top_x_past_i64_inside_the_coordinate_range() {
+    let mut ae = Active::new();
+    ae.bot = Point64::new(-37_279_890_976, 1_170_770_523_722);
+    ae.top = Point64::new(-51_679_890_976, 1_170_770_523_721);
+    ae.dx = crate::engine_fns::get_dx(ae.bot, ae.top);
+    assert_eq!(ae.dx, 1.44e10);
+    assert_eq!(crate::engine_fns::top_x(&ae, 1_156_370_523_722), i64::MIN);
+
+    let paths: Paths64 = vec![
+        make_path64(&[
+            203362178059,
+            1185170523722,
+            -22879890976,
+            1185170523722,
+            -22879890976,
+            1170770523722,
+            -37279890976,
+            1170770523722,
+            -37279890976,
+            1156370523722,
+            217762178059,
+            1156370523722,
+            217762178059,
+            1170770523722,
+            203362178059,
+            1170770523722,
+            203362178059,
+            1185170523722,
+        ]),
+        make_path64(&[
+            232162178059,
+            1692456445046,
+            217762178059,
+            1692456445046,
+            217762178059,
+            1678056445046,
+            203362178059,
+            1678056445046,
+            203362178059,
+            1185170523722,
+            217762178059,
+            1185170523722,
+            217762178059,
+            1170770523722,
+            232162178059,
+            1170770523722,
+            232162178059,
+            1692456445046,
+        ]),
+        make_path64(&[
+            203362178059,
+            1678056445046,
+            203362178059,
+            1692456445046,
+            217762178059,
+            1692456445046,
+            217762178059,
+            1706856445046,
+            -37279891005,
+            1706856445041,
+            -37279891005,
+            1692456445041,
+            -22879891004,
+            1692456445041,
+            -22879891004,
+            1678056445041,
+            203362178059,
+            1678056445046,
+        ]),
+        make_path64(&[
+            -37279890976,
+            1170770523722,
+            -37279890977,
+            1185170523722,
+            -22879890976,
+            1185170523723,
+            -22879891004,
+            1678056445041,
+            -37279891004,
+            1678056445040,
+            -37279891005,
+            1692456445041,
+            -51679891005,
+            1692456445040,
+            -51679890976,
+            1170770523721,
+            -37279890976,
+            1170770523722,
+        ]),
+    ];
+    let solution = crate::union_64(&paths, &Paths64::new(), FillRule::NonZero);
+    assert_eq!(solution.len(), 4, "{solution:?}");
+    for path in &solution {
+        let mut pts: Vec<_> = path.iter().map(|p| (p.x, p.y)).collect();
+        pts.sort_unstable();
+        pts.dedup();
+        assert_eq!(pts.len(), path.len(), "no ring touches itself: {path:?}");
+    }
 }
 
 // ---- the arena limit, with a small one standing in for u32::MAX ----
