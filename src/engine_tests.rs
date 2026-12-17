@@ -1784,8 +1784,8 @@ fn out_rec_index_links_are_u32() {
 
 /// do_horizontal asks for top_x at the y of the vertex after a horizontal, which can lie far
 /// outside the edge's own y range. Near MAX_COORD the rounded offset and the sum leave i64;
-/// the x clamps (C++ is undefined there), and a debug build does not panic. Found by clamped
-/// offsets; values from such a union.
+/// both saturate (C++ is undefined there), and a debug build does not panic. Found by
+/// clamped offsets; values from such a union.
 #[test]
 fn test_top_x_extrapolation_past_i64() {
     let max = crate::core::constants::MAX_COORD;
@@ -1797,9 +1797,9 @@ fn test_top_x_extrapolation_past_i64() {
     assert_eq!(crate::engine_fns::top_x(&ae, far_y), i64::MAX);
 }
 
-/// A representable offset whose sum with bot.x leaves i64 clamps on every target
+/// A representable offset whose sum with bot.x leaves i64 saturates on every target
 #[test]
-fn test_top_x_sum_past_i64_clamps() {
+fn test_top_x_sum_past_i64_saturates() {
     let mut ae = Active::new();
     ae.bot = Point64::new(1 << 62, 0);
     ae.top = Point64::new((1 << 62) + (1 << 40), -1);
@@ -1812,57 +1812,83 @@ fn test_top_x_sum_past_i64_clamps() {
     assert_eq!(crate::engine_fns::top_x(&ae, -(1 << 22)), i64::MIN);
 }
 
-/// An offset beyond i64 that an opposite bot.x brings back into range gives the exact x;
-/// saturating the offset first would give i64::MAX - 10^18
+/// An offset beyond i64 saturates before it is added. With bot.x anywhere in the coordinate
+/// range, the x is still beyond MAX_COORD on the offset's side, so it keeps its order
+/// against every x in range: here bot.x is the farthest the range allows against the offset.
 #[test]
-fn test_top_x_offset_past_i64_cancelled_by_bot_x() {
+fn test_top_x_saturated_offset_stays_past_the_coordinate_range() {
+    let max = crate::core::constants::MAX_COORD;
     let mut ae = Active::new();
-    ae.bot = Point64::new(-1_000_000_000_000_000_000, 0);
-    ae.top = Point64::new(-1_000_000_000_000_000_000 + 10_000_000_000_000, -1);
+    ae.bot = Point64::new(-max, 0);
+    ae.top = Point64::new(-max + 10_000_000_000_000, -1);
     ae.dx = crate::engine_fns::get_dx(ae.bot, ae.top);
     assert_eq!(ae.dx, -1e13);
-    assert_eq!(
-        crate::engine_fns::top_x(&ae, -1_000_000),
-        9_000_000_000_000_000_000
-    );
+    // the exact offset is 1e19
+    let x = crate::engine_fns::top_x(&ae, -1_000_000);
+    assert_eq!(x, i64::MAX - max);
+    assert!(x > max);
+
+    ae.bot.x = max;
+    ae.top.x = max - 10_000_000_000_000;
+    ae.dx = crate::engine_fns::get_dx(ae.bot, ae.top);
+    let x = crate::engine_fns::top_x(&ae, -1_000_000);
+    assert_eq!(x, i64::MIN + max);
+    assert!(x < -max);
 }
 
-/// Wherever the offset and the sum fit in i64, top_x is the plain C++ sum
+/// Wherever the offset and the sum fit in i64, top_x is the plain C++ sum: inside the
+/// edge's y range and outside it, on both sides
 #[test]
 fn test_top_x_in_range_is_the_cpp_sum() {
     let mut ae = Active::new();
-    for (bot, top) in [
-        ((-3, 7), (12, -5)),
-        ((1_000_000_007, -999), (-999_999_937, 1_000_001)),
+    for (bot, top, xs) in [
+        (
+            (-3, 7),
+            (12, -5),
+            [(-8, 16), (-4, 11), (1, 5), (9, -5), (1007, -1253)],
+        ),
+        (
+            (1_000_000_007, -999),
+            (-999_999_937, 1_000_001),
+            [
+                (999_998, -999_993_943),
+                (1_000_002, -1_000_001_935),
+                (499_501, 35),
+                (-997, 999_996_011),
+                (1, 998_002_005),
+            ],
+        ),
         (
             (-37_279_890_976, 1_170_770_523_722),
             (-51_679_890_976, 1_170_770_523_721),
+            [
+                (1_170_770_523_718, -94_879_890_976),
+                (1_170_770_523_722, -37_279_890_976),
+                (1_170_770_523_721, -51_679_890_976),
+                (1_170_770_523_724, -8_479_890_976),
+                (1_170_770_524_722, 14_362_720_109_024),
+            ],
         ),
     ] {
         ae.bot = Point64::new(bot.0, bot.1);
         ae.top = Point64::new(top.0, top.1);
         ae.dx = crate::engine_fns::get_dx(ae.bot, ae.top);
-        for y in [
-            top.1 - 3,
-            top.1 + 1,
-            (bot.1 + top.1) / 2,
-            bot.1 + 2,
-            bot.1 + 1000,
-        ] {
-            let offset = crate::core::round_to_int64(ae.dx * (y - ae.bot.y) as f64);
-            if let Some(x) = ae.bot.x.checked_add(offset) {
-                if offset != i64::MAX && offset != i64::MIN {
-                    assert_eq!(crate::engine_fns::top_x(&ae, y), x);
-                }
-            }
+        for (y, x) in xs {
+            assert_eq!(
+                crate::engine_fns::top_x(&ae, y),
+                x,
+                "{bot:?} {top:?} at {y}"
+            );
         }
     }
 }
 
 /// A near-horizontal edge (a dy of 1 over a dx of 1.44e10) asked 1.44e10 below its bottom
 /// by do_horizontal, at coordinates far inside MAX_COORD: the exact x is -2.07e20. Wrapped
-/// to +9.2e18 it made do_horizontal stop at the wrong edge, and the union joined two
-/// polygons that meet at one point into one ring that touches itself there.
+/// to +9.2e18 it makes do_horizontal stop at the wrong edge, and the union joins two
+/// polygons that meet at one point into one ring that touches itself there. C++ has no
+/// defined result for that x; the crate is ahead of it here and saturates, so the four
+/// polygons, which meet only at single points, stay four rings.
 #[test]
 fn test_top_x_past_i64_inside_the_coordinate_range() {
     let mut ae = Active::new();

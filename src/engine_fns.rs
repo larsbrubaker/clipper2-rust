@@ -52,16 +52,15 @@ pub fn get_dx(pt1: Point64, pt2: Point64) -> f64 {
     }
 }
 
-/// 2^63: every f64 of a smaller magnitude converts to i64 without saturating
-const I64_RANGE_F64: f64 = 9_223_372_036_854_775_808.0;
-
 /// Get the x coordinate of an active edge at a given y
-/// Port from clipper.engine.cpp TopX; unlike C++ (undefined there), an x beyond i64
-/// clamps to `i64::MIN` or `i64::MAX`, which keeps its order against every x in range.
-/// do_horizontal asks for the x of an edge at the y of the vertex after a horizontal, far
-/// outside the edge's own y range: a near-horizontal edge (a dy of 1 over a dx of 1e10)
-/// asked 1e10 below it leaves i64 with coordinates far inside MAX_COORD. A wrapped x has
-/// the opposite sign, and do_horizontal stops at the wrong edge.
+/// Port from clipper.engine.cpp TopX. Not in C++ (undefined there): an x beyond i64
+/// saturates instead of wrapping. do_horizontal asks for the x of an edge at the y of the
+/// vertex after a horizontal, far outside the edge's own y range: a near-horizontal edge
+/// (a dy of 1 over a dx of 1e10) asked 1e10 below it leaves i64 with coordinates far inside
+/// MAX_COORD. A wrapped x has the opposite sign, and do_horizontal stops at the wrong edge.
+/// The offset saturates first, as round_to_int64 does, then the sum. With bot.x in the
+/// coordinate range a saturated offset leaves the x beyond MAX_COORD on the offset's side,
+/// so it keeps its order against every x in range, which is all do_horizontal asks of it.
 #[inline]
 pub fn top_x(ae: &Active, current_y: i64) -> i64 {
     if current_y == ae.top.y || ae.top.x == ae.bot.x {
@@ -69,19 +68,8 @@ pub fn top_x(ae: &Active, current_y: i64) -> i64 {
     } else if current_y == ae.bot.y {
         ae.bot.x
     } else {
-        // Integer valued. Within the coordinate range |dx| <= 2^62 and the y distance is
-        // below 2^62, so |r| <= 2^124 converts to i128 exactly (through i64 when it fits: a
-        // float to i128 cast is a library call). Beyond the range the cast saturates and
-        // takes NaN to 0, as round_to_int64 does.
-        let r = crate::core::nearbyint_f64(ae.dx * (current_y - ae.bot.y) as f64);
-        let offset = if r.abs() < I64_RANGE_F64 {
-            r as i64 as i128
-        } else {
-            r as i128
-        };
-        (ae.bot.x as i128)
-            .saturating_add(offset)
-            .clamp(i64::MIN as i128, i64::MAX as i128) as i64
+        let offset = crate::core::round_to_int64(ae.dx * (current_y - ae.bot.y) as f64);
+        ae.bot.x.saturating_add(offset)
     }
 }
 

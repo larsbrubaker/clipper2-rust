@@ -174,14 +174,16 @@
 //!   range. No parity case changes.
 //! - [`round_to_int64`](crate::round_to_int64) saturates values outside the `i64` range
 //!   and takes NaN to 0 on every target. C++ has no defined result there, and its
-//!   binaries differ by platform. Such values arise only from coordinates outside the
-//!   supported range.
-//! - An edge's x at a scan line far outside its own y range clamps to `i64::MIN` or
-//!   `i64::MAX` when it leaves `i64` (`TopX`). In C++ that sum is undefined, and it wraps
-//!   in practice. `DoHorizontal` asks for such an x of a near-horizontal edge, and a
-//!   wrapped x of the opposite sign makes it stop at the wrong edge, with coordinates far
-//!   inside the range: a union returned two polygons that meet at one point as one ring
-//!   that touches itself there. No parity case changes.
+//!   binaries differ by platform. With coordinates inside the supported range such a
+//!   value arises only in `TopX` (the next item).
+//! - An edge's x at a scan line far outside its own y range saturates when it leaves
+//!   `i64` (`TopX`): the rounded offset first, then its sum with the x of the edge's
+//!   bottom. C++ has no defined result for either, and a sum that wraps has the opposite
+//!   sign. `DoHorizontal` asks for such an x of a near-horizontal edge and with a wrapped
+//!   one stops at the wrong edge, with coordinates far inside the range: a union returns
+//!   two polygons that meet at one point as one ring that touches itself there. A
+//!   saturated x stays beyond the coordinate range on its own side, which is all that
+//!   `DoHorizontal` needs of it. No parity case changes.
 //! - The crate needs the default floating-point environment (round to nearest, ties to
 //!   even, exceptions disabled). C++ honours the current rounding mode.
 //! - One execution may use at most `u32::MAX` slots in each engine arena and panics with
