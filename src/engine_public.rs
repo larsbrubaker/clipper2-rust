@@ -85,6 +85,7 @@ impl PolyTree64 {
 
     /// Add a child path to a parent node
     pub fn add_child(&mut self, parent_idx: usize, path: Path64) -> usize {
+        assert!(parent_idx < self.nodes.len(), "parent must already exist");
         let child_idx = self.nodes.len();
         self.nodes.push(PolyPath64::with_path(parent_idx, path));
         self.nodes[parent_idx].children.push(child_idx);
@@ -102,21 +103,18 @@ impl PolyTree64 {
         self.nodes.push(PolyPath64::new());
     }
 
-    /// Get level of a node
+    /// Distance to the root.
+    ///
+    /// # Panics
+    /// If the parent chain cycles, has a missing node or exceeds u32 depth.
     pub fn level(&self, node_idx: usize) -> u32 {
-        let mut result = 0u32;
-        let mut p = self.nodes[node_idx].parent;
-        while let Some(parent_idx) = p {
-            result += 1;
-            p = self.nodes[parent_idx].parent;
-        }
-        result
+        crate::tree_depth::level(self.nodes.len(), node_idx, |i| self.nodes[i].parent)
+            .expect("invalid polygon parent chain")
     }
 
     /// Check if a node is a hole
     pub fn is_hole(&self, node_idx: usize) -> bool {
-        let lvl = self.level(node_idx);
-        lvl > 0 && (lvl & 1) == 0
+        crate::tree_depth::hole(self.level(node_idx))
     }
 
     /// Area of a node and everything below it
@@ -280,19 +278,17 @@ impl PolyTreeD {
         self.nodes[0].scale = scale;
     }
 
+    /// Distance to the root.
+    ///
+    /// # Panics
+    /// If the parent chain cycles, has a missing node or exceeds u32 depth.
     pub fn level(&self, node_idx: usize) -> u32 {
-        let mut result = 0u32;
-        let mut p = self.nodes[node_idx].parent;
-        while let Some(parent_idx) = p {
-            result += 1;
-            p = self.nodes[parent_idx].parent;
-        }
-        result
+        crate::tree_depth::level(self.nodes.len(), node_idx, |i| self.nodes[i].parent)
+            .expect("invalid polygon parent chain")
     }
 
     pub fn is_hole(&self, node_idx: usize) -> bool {
-        let lvl = self.level(node_idx);
-        lvl > 0 && (lvl & 1) == 0
+        crate::tree_depth::hole(self.level(node_idx))
     }
 
     /// Area of a node and everything below it

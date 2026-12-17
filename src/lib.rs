@@ -79,6 +79,7 @@ pub mod engine;
 mod engine_fns;
 pub mod engine_public;
 pub mod rectclip;
+mod tree_depth;
 pub mod triangulation;
 pub mod version;
 

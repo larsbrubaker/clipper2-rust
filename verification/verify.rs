@@ -1,6 +1,9 @@
 //! Standalone Verus root, sharing production code with the sweep.
+#![feature(proc_macro_hygiene)]
 #[path = "../src/contribution.rs"]
 mod contribution;
+#[path = "../src/tree_depth.rs"]
+mod tree_depth;
 use contribution::*;
 use vstd::prelude::*;
 
@@ -24,5 +27,23 @@ fn parity(op:ClipType,subject:i32,clip:i32)
     let next=toggle(clip);
     let take=closed(op,FillRule::EvenOdd,PathType::Clip,1,subject);
     assert(take==(result(op,subject==1,clip==1)!=result(op,subject==1,next==1)));
+}
+}
+
+verus! {
+// Bind the callback contract to the stable parent array used by both
+// polygon trees. In particular the tree root is never a hole.
+fn tree_contract(p:&[Option<usize>],i:usize,d:u32)
+    requires tree_depth::depth(p@,i,d as nat),
+{
+    let parent=|k:usize| -> (v:Option<usize>)
+        requires k<p.len(),
+        ensures v==p@[k as int],
+    { p[k] };
+    assert(tree_depth::follows(parent,p@));
+    let found=tree_depth::level(p.len(),i,parent);
+    assert(found==Some(d));
+    let hole=tree_depth::hole(d);
+    assert(hole==(d!=0 && d%2==0));
 }
 }

@@ -221,6 +221,12 @@ nonzero closed-edge counts, normalized parity for region counts and a
 representable next winding. Selecting neighboring edges in the sweep and
 computing their geometry remain outside the proof.
 
+[Polygon tree traversal](src/tree_depth.rs) checks the parent walk used by
+both integer and floating-point trees. It returns the first root depth
+when representable and rejects dangling links or cycles within the node
+count. Holes have positive even depth. The parent callback must reflect
+a stable array of links.
+
 ## Development
 
 ### Prerequisites
