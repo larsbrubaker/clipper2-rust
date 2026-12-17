@@ -83,6 +83,9 @@
 //!   the triangle now. C++ gives nothing (see below).
 //! - A hole or island is no longer lost because a crossing far from it rounds just beyond
 //!   the coordinate range (since 2.0.2; see below).
+//! - Polygons that meet at one point are no longer joined into one ring that touches
+//!   itself there because a nearly horizontal edge's x, taken far outside the edge's own
+//!   y range, left `i64` and wrapped (since 2.0.3; see below).
 //! - `Clipper64::execute_tree`, `ClipperD::execute` and `ClipperD::execute_tree` leave the
 //!   caller's outputs untouched when the sweep fails (1.3 cleared them first).
 //! - `clear()` on `Clipper64` and `ClipperD` frees the vertex storage and no longer
