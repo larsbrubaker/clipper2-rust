@@ -10,13 +10,6 @@ use crate::engine::*;
 // Engine Free Functions - Direct port from clipper.engine.cpp
 // ============================================================================
 
-/// Check if a value is odd
-/// Direct port from clipper.engine.cpp line 61
-#[inline]
-pub fn is_odd(val: i32) -> bool {
-    val & 1 != 0
-}
-
 /// Check if an active edge is "hot" (has an output record)
 /// Direct port from clipper.engine.cpp line 67
 #[inline]

@@ -73,6 +73,7 @@
 //! - [`Path64`] / [`Paths64`]: Integer coordinates (`i64`) — recommended for precision
 //! - [`PathD`] / [`PathsD`]: Floating-point coordinates (`f64`) — convenient for external data
 
+mod contribution;
 pub mod core;
 pub mod engine;
 mod engine_fns;

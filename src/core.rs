@@ -6,21 +6,7 @@
 use num_traits::{Float, Num, Zero};
 use std::fmt::{Debug, Display};
 
-/// Fill rule determines how polygons with self-intersections are filled
-/// Direct port from clipper.core.h line 108
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[repr(C)]
-pub enum FillRule {
-    /// Even-odd fill rule (also known as Alternate)
-    #[default]
-    EvenOdd,
-    /// Non-zero fill rule (also known as Winding)
-    NonZero,
-    /// Positive fill rule
-    Positive,
-    /// Negative fill rule
-    Negative,
-}
+pub use crate::contribution::FillRule;
 
 /// Location of a point relative to a rectangle
 /// Direct port from clipper.rectclip.h line 20

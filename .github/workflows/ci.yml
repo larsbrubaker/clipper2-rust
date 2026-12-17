@@ -9,6 +9,14 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verus:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash verification/check.sh --install-toolchain
+
   test:
     name: Test
     runs-on: ${{ matrix.os }}

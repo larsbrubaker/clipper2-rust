@@ -29,27 +29,7 @@ pub(crate) const NONE: usize = usize::MAX;
 // Enums - Direct port from clipper.engine.h lines 29-36
 // ============================================================================
 
-/// Type of clipping operation
-/// Direct port from clipper.engine.h line 29
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[repr(C)]
-pub enum ClipType {
-    #[default]
-    NoClip,
-    Intersection,
-    Union,
-    Difference,
-    Xor,
-}
-
-/// Whether a path is Subject or Clip
-/// Direct port from clipper.engine.h line 31
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(C)]
-pub enum PathType {
-    Subject,
-    Clip,
-}
+pub use crate::contribution::{ClipType, PathType};
 
 /// How an edge joins with another (for horizontal processing)
 /// Direct port from clipper.engine.h line 32
@@ -1385,68 +1365,20 @@ impl ClipperBase {
     /// Direct port from clipper.engine.cpp IsContributingClosed (line 908)
     fn is_contributing_closed(&self, e_idx: usize) -> bool {
         let e = &self.active_arena[e_idx];
-        match self.fillrule {
-            FillRule::EvenOdd => {}
-            FillRule::NonZero => {
-                if e.wind_cnt.abs() != 1 {
-                    return false;
-                }
-            }
-            FillRule::Positive => {
-                if e.wind_cnt != 1 {
-                    return false;
-                }
-            }
-            FillRule::Negative => {
-                if e.wind_cnt != -1 {
-                    return false;
-                }
-            }
-        }
-
-        match self.cliptype {
-            ClipType::NoClip => false,
-            ClipType::Intersection => match self.fillrule {
-                FillRule::Positive => e.wind_cnt2 > 0,
-                FillRule::Negative => e.wind_cnt2 < 0,
-                _ => e.wind_cnt2 != 0,
-            },
-            ClipType::Union => match self.fillrule {
-                FillRule::Positive => e.wind_cnt2 <= 0,
-                FillRule::Negative => e.wind_cnt2 >= 0,
-                _ => e.wind_cnt2 == 0,
-            },
-            ClipType::Difference => {
-                let result = match self.fillrule {
-                    FillRule::Positive => e.wind_cnt2 <= 0,
-                    FillRule::Negative => e.wind_cnt2 >= 0,
-                    _ => e.wind_cnt2 == 0,
-                };
-                if self.get_poly_type_idx(e_idx) == PathType::Subject {
-                    result
-                } else {
-                    !result
-                }
-            }
-            ClipType::Xor => true,
-        }
+        crate::contribution::closed(
+            self.cliptype,
+            self.fillrule,
+            self.get_poly_type_idx(e_idx),
+            e.wind_cnt,
+            e.wind_cnt2,
+        )
     }
 
     /// Check if an open path edge is contributing to the solution
     /// Direct port from clipper.engine.cpp IsContributingOpen (line 984)
     fn is_contributing_open(&self, e_idx: usize) -> bool {
         let e = &self.active_arena[e_idx];
-        let (is_in_clip, is_in_subj) = match self.fillrule {
-            FillRule::Positive => (e.wind_cnt2 > 0, e.wind_cnt > 0),
-            FillRule::Negative => (e.wind_cnt2 < 0, e.wind_cnt < 0),
-            _ => (e.wind_cnt2 != 0, e.wind_cnt != 0),
-        };
-
-        match self.cliptype {
-            ClipType::Intersection => is_in_clip,
-            ClipType::Union => !is_in_subj && !is_in_clip,
-            _ => !is_in_clip,
-        }
+        crate::contribution::open_path(self.cliptype, self.fillrule, e.wind_cnt, e.wind_cnt2)
     }
 
     /// Set wind count for a closed path edge
@@ -1473,30 +1405,8 @@ impl ClipperBase {
             } else {
                 let e2_wind_cnt = self.active_arena[e2_idx].wind_cnt;
                 let e2_wind_dx = self.active_arena[e2_idx].wind_dx;
-                // NonZero, Positive, or Negative filling
-                if e2_wind_cnt * e2_wind_dx < 0 {
-                    // opposite directions: 'e' is outside 'e2'
-                    if e2_wind_cnt.abs() > 1 {
-                        if e2_wind_dx * e_wind_dx < 0 {
-                            self.active_arena[e_idx].wind_cnt = e2_wind_cnt;
-                        } else {
-                            self.active_arena[e_idx].wind_cnt = e2_wind_cnt + e_wind_dx;
-                        }
-                    } else {
-                        self.active_arena[e_idx].wind_cnt = if self.is_open_idx(e_idx) {
-                            1
-                        } else {
-                            e_wind_dx
-                        };
-                    }
-                } else {
-                    // 'e' must be inside 'e2'
-                    if e2_wind_dx * e_wind_dx < 0 {
-                        self.active_arena[e_idx].wind_cnt = e2_wind_cnt;
-                    } else {
-                        self.active_arena[e_idx].wind_cnt = e2_wind_cnt + e_wind_dx;
-                    }
-                }
+                self.active_arena[e_idx].wind_cnt =
+                    crate::contribution::advance(e2_wind_cnt, e2_wind_dx, e_wind_dx);
                 self.active_arena[e_idx].wind_cnt2 = self.active_arena[e2_idx].wind_cnt2;
                 e2_start = self.ael_next.get(e2_idx);
             }
@@ -1512,7 +1422,7 @@ impl ClipperBase {
                 if let Some(e2i) = e2_cur {
                     if self.get_poly_type_idx(e2i) != pt && !self.is_open_idx(e2i) {
                         let wc2 = self.active_arena[e_idx].wind_cnt2;
-                        self.active_arena[e_idx].wind_cnt2 = if wc2 == 0 { 1 } else { 0 };
+                        self.active_arena[e_idx].wind_cnt2 = crate::contribution::toggle(wc2);
                     }
                     e2_cur = self.ael_next.get(e2i);
                 } else {
@@ -1544,17 +1454,17 @@ impl ClipperBase {
             while e2_opt != Some(e_idx) {
                 if let Some(e2i) = e2_opt {
                     if self.get_poly_type_idx(e2i) == PathType::Clip {
-                        cnt2 += 1;
+                        cnt2 = crate::contribution::toggle(cnt2);
                     } else if !self.is_open_idx(e2i) {
-                        cnt1 += 1;
+                        cnt1 = crate::contribution::toggle(cnt1);
                     }
                     e2_opt = self.ael_next.get(e2i);
                 } else {
                     break;
                 }
             }
-            self.active_arena[e_idx].wind_cnt = if is_odd(cnt1) { 1 } else { 0 };
-            self.active_arena[e_idx].wind_cnt2 = if is_odd(cnt2) { 1 } else { 0 };
+            self.active_arena[e_idx].wind_cnt = cnt1;
+            self.active_arena[e_idx].wind_cnt2 = cnt2;
         } else {
             while e2_opt != Some(e_idx) {
                 if let Some(e2i) = e2_opt {

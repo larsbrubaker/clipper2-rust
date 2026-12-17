@@ -81,3 +81,6 @@ required-features = ["geo"]
 [[example]]
 name = "using_z"
 required-features = ["using_z"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }

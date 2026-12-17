@@ -151,6 +151,7 @@ fn test_horz_join_new() {
 
 #[test]
 fn test_is_odd() {
+    use crate::contribution::is_odd;
     assert!(is_odd(1));
     assert!(is_odd(3));
     assert!(is_odd(-1));

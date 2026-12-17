@@ -207,6 +207,20 @@ cargo run --example benchmark_cli      # Performance benchmark
 cargo run --example using_z --features using_z   # Z-callback demo
 ```
 
+## Topology verification
+
+CI runs `bash verification/check.sh --install-toolchain` on pushes to
+main and on pull requests. The script verifies the pinned Verus archive
+by SHA-256 and runs with `--no-cheating`. Cargo needs no proof dependencies.
+
+The [production edge decisions](src/contribution.rs) are checked against
+the Boolean membership on either side of a closed edge. The proof covers
+all four fill rules, both operands, open-subject clipping, and the next
+signed winding given a previous count and two unit directions. It assumes
+nonzero closed-edge counts, normalized parity for region counts and a
+representable next winding. Selecting neighboring edges in the sweep and
+computing their geometry remain outside the proof.
+
 ## Development
 
 ### Prerequisites
