@@ -899,3 +899,43 @@ fn test_union_with_out_of_range_input_drops_small_triangle() {
 
     assert!(solution.iter().all(|path| path.len() == 4));
 }
+
+// Not in TestPolygons.cpp: C++ c9ed35b loses area from the first, third and fourth of these
+// simple polygons when it clips them alone or with themselves (PolyClipping/Clipper2#28). Each has an edge, the far
+// edge, whose top is also the end of a run of edges in line with it from a local minimum: in the
+// first, (7,5) (8,3) (9,1) runs to the top of (6,8) (9,1). At the local minimum's y the far edge
+// is under half a unit away, so its rounded x is the local minimum's, and the run was put on the
+// wrong side of it, flattening the spike between them. Every polygon comes back as it is.
+#[test]
+fn test_clip_keeps_spike_in_line_with_far_edge_top() {
+    use clipper2_rust::FillRule::{EvenOdd, NonZero};
+    let polygons: [&[i64]; 4] = [
+        &[1, 1, 1, 8, 4, 5, 6, 8, 9, 1, 8, 3, 7, 5],
+        // the same, mirrored, so the run is a left bound; C++ already keeps this one
+        &[9, 1, 9, 8, 6, 5, 4, 8, 1, 1, 2, 3, 3, 5],
+        &[20, 23, 60, 65, 8, 3, 18, 15, 28, 27],
+        &[2, 8, 13, 18, 11, 14, 4, 0, 14, 19],
+    ];
+    let none = Paths64::new();
+
+    for polygon in &polygons {
+        let subject = vec![clipper2_rust::make_path64(polygon)];
+        let expected = area_paths(&subject).abs();
+        let mut corners: Vec<Point64> = subject[0].clone();
+        corners.sort_by_key(|p| (p.x, p.y));
+
+        for fill_rule in [NonZero, EvenOdd] {
+            for solution in [
+                clipper2_rust::union_64(&subject, &none, fill_rule),
+                clipper2_rust::union_64(&subject, &subject, fill_rule),
+                clipper2_rust::intersect_64(&subject, &subject, fill_rule),
+            ] {
+                assert_eq!(solution.len(), 1, "{:?}", polygon);
+                assert_eq!(area_paths(&solution).abs(), expected, "{:?}", polygon);
+                let mut found = solution[0].clone();
+                found.sort_by_key(|p| (p.x, p.y));
+                assert_eq!(found, corners, "{:?}", polygon);
+            }
+        }
+    }
+}
